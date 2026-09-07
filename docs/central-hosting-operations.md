@@ -64,6 +64,10 @@ onwatch collector status --json
 
 `collector install` uses the distinct `dev.onllm.onwatch.collector` LaunchAgent on macOS and `onWatch Collector` Scheduled Task on Windows. It does not replace the full daemon. Windows installation restricts the token file ACL to the current user. `collector uninstall` preserves queued events unless `--purge-spool` is explicitly supplied.
 
+Linux uses the [native user service](../../deploy/linux/README.md). Install it
+under the user who owns the usage logs, including on Server2 when that host also
+runs coding tools. The central container itself needs no provider credentials.
+
 ## Account poll ownership
 
 Assign exactly one owner per provider account:
