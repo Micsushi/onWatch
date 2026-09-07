@@ -699,9 +699,9 @@ func mirrorCentralQuotaSnapshot(tx *sql.Tx, provider, externalID string, capture
 		id, _ := result.LastInsertId()
 		return insertValues(`INSERT INTO anthropic_quota_values(snapshot_id, quota_name, utilization, resets_at) VALUES(?, ?, ?, ?)`, id, false)
 	case "openai":
-		accountID := int64(1)
-		if parsed, err := strconv.ParseInt(externalID, 10, 64); err == nil && parsed > 0 {
-			accountID = parsed
+		accountID, err := centralCodexAccountID(tx, externalID, captured)
+		if err != nil {
+			return err
 		}
 		result, err := tx.Exec(`INSERT INTO codex_snapshots(captured_at, account_id, raw_json, quota_count) VALUES(?, ?, '', ?)`, captured, accountID, len(snapshot.Metrics))
 		if err != nil {
@@ -833,6 +833,32 @@ func mirrorCentralQuotaSnapshot(tx *sql.Tx, provider, externalID string, capture
 		return err
 	}
 	return nil
+}
+
+// Resolve the provider identity inside the ingest transaction. External account
+// IDs are not local SQLite row IDs; falling back to row 1 merges unrelated users.
+func centralCodexAccountID(tx *sql.Tx, externalID, captured string) (int64, error) {
+	var id int64
+	err := tx.QueryRow(`SELECT id FROM provider_accounts WHERE provider = 'codex' AND external_id = ? ORDER BY id LIMIT 1`, externalID).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	// Retain the numeric account assignments supported by earlier releases.
+	if parsed, err := strconv.ParseInt(externalID, 10, 64); err == nil && parsed > 0 {
+		if err := tx.QueryRow(`SELECT id FROM provider_accounts WHERE provider = 'codex' AND id = ?`, parsed).Scan(&id); err == nil {
+			return id, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+	}
+	result, err := tx.Exec(`INSERT INTO provider_accounts(provider, name, created_at, external_id) VALUES('codex', ?, ?, ?)`, "central:"+externalID, captured, externalID)
+	if err != nil {
+		return 0, err
+	}
+	return result.LastInsertId()
 }
 
 func quotaMetricMap(metrics []ingest.QuotaMetric) map[string]*ingest.QuotaMetric {

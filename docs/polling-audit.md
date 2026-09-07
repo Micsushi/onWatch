@@ -24,6 +24,17 @@ contracts, and the separate Quota Wake worker and its offline tests.
 | Collector Gemini skipped project discovery | Quota requests could lack project context | Resolve tier/project before quotas |
 | Antigravity web test depended on a real language server | Local and CI checks failed based on host state | Stub discovery in the handler test |
 | Quota Wake fallback ignored response contents | A successful HTTP exchange counted as a successful wake without evidence | Require exact text, token usage, and no tool output |
+| Central Codex mirroring treated external IDs as local row IDs | Distinct accounts collapsed into the default history | Resolve the persistent provider identity inside the ingest transaction |
+| Ingestion bypassed quota trackers and alerts | A credential-free server stored quotas without evaluating live alerts | Process fresh, latest observations from a durable database cursor outside the HTTP handler |
+| Collector registered after its first source scan | Large first scans delayed device visibility | Send the initial heartbeat before scanning |
+| Imported-history export chose a broad provenance scan | Windows export spent minutes repeatedly scanning the same table | Cover the local-record lookup and provenance ordering with one index |
+
+The central monitor suppresses historical and out-of-order observations, retains
+its cursor across restarts, and retries processing failures. Claude, Codex,
+Gemini, and Antigravity reuse their existing cycle trackers. Notification
+delivery retains the existing channel cooldown and retry behavior; this is not
+an exactly-once external delivery guarantee. Ingest-enabled dashboards create
+trackers even when provider credentials are held only by collectors.
 
 The Codex account header is verified against the
 [official backend client](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs).

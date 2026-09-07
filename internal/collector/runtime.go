@@ -84,6 +84,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	defer uploadTicker.Stop()
 	heartbeatTicker := time.NewTicker(60 * time.Second)
 	defer heartbeatTicker.Stop()
+	_ = r.heartbeatOnce(ctx)
 	_ = r.collectOnce(ctx)
 	_ = r.uploadOnce(ctx)
 	_ = r.heartbeatOnce(ctx)

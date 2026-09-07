@@ -69,11 +69,21 @@ onwatch collector status --json
 Assign exactly one owner per provider account:
 
 ```sh
-docker exec onwatch /app/onwatch device assign --provider codex --account 1 --owner device --device-id DEVICE_ID --poll-interval 60s
+docker exec onwatch /app/onwatch device assign --provider codex --account PROVIDER_EXTERNAL_ID --owner device --device-id DEVICE_ID --credential-alias ONWATCH_CODEX_WORK_HOME --poll-interval 60s
 docker exec onwatch /app/onwatch device owners --json
 ```
 
 Use `--owner server` when Server2 has the credential. To transfer ownership, first stop the old poller, then unassign, then assign the new owner. There is no automatic failover. `device unassign` preserves history and removes the assignment from the device heartbeat configuration.
+
+For Codex, use the credential's external account identity, preferably the
+account/user composite used by the existing imported profile. Set the named
+credential alias in the device's `~/.onwatch/.env` to that account's `CODEX_HOME`
+directory. The collector reads the owner's current access token and verifies the
+identity on each poll. It does not rotate a shared refresh grant. Numeric local
+database IDs remain readable for legacy history, but are not credential identities.
+
+The server evaluates fresh collector quotas every 15 seconds from a persistent
+cursor. Offline history and superseded samples do not generate live alerts.
 
 Rotation prints a replacement token once and invalidates the prior token:
 
