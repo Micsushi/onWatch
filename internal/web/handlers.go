@@ -87,38 +87,38 @@ type MiniMaxAccountReloader interface {
 
 // Handler handles HTTP requests for the web dashboard
 type Handler struct {
-	store                *store.Store
-	tracker              *tracker.Tracker
-	zaiTracker           *tracker.ZaiTracker
-	anthropicTracker     *tracker.AnthropicTracker
-	copilotTracker       *tracker.CopilotTracker
-	codexTracker         *tracker.CodexTracker
+	store                 *store.Store
+	tracker               *tracker.Tracker
+	zaiTracker            *tracker.ZaiTracker
+	anthropicTracker      *tracker.AnthropicTracker
+	copilotTracker        *tracker.CopilotTracker
+	codexTracker          *tracker.CodexTracker
 	antigravityTracker    *tracker.AntigravityTracker
 	antigravityWakeRunner *agent.AntigravityWakeRunner
 	minimaxTracker        *tracker.MiniMaxTracker
-	geminiTracker        *tracker.GeminiTracker
-	openrouterTracker    *tracker.OpenRouterTracker
-	cursorTracker        *tracker.CursorTracker
-	updater              *update.Updater
-	notifier             Notifier
-	agentManager         ProviderAgentController
-	minimaxAgentMgr      MiniMaxAccountReloader
-	logger               *slog.Logger
-	dashboardTmpl        *template.Template
-	loginTmpl            *template.Template
-	settingsTmpl         *template.Template
-	sessions             *SessionStore
-	config               *config.Config
-	metrics              *metrics.Metrics
-	version              string
-	smtpTestMu           sync.Mutex
-	smtpTestLastSent     time.Time
-	pushTestMu           sync.Mutex
-	pushTestLastSent     time.Time
-	discordTestMu        sync.Mutex
-	discordTestLastSent  time.Time
-	rateLimiter          *LoginRateLimiter // Per-IP rate limiting for login attempts
-	apiIntegrationsCache apiIntegrationResponseCache
+	geminiTracker         *tracker.GeminiTracker
+	openrouterTracker     *tracker.OpenRouterTracker
+	cursorTracker         *tracker.CursorTracker
+	updater               *update.Updater
+	notifier              Notifier
+	agentManager          ProviderAgentController
+	minimaxAgentMgr       MiniMaxAccountReloader
+	logger                *slog.Logger
+	dashboardTmpl         *template.Template
+	loginTmpl             *template.Template
+	settingsTmpl          *template.Template
+	sessions              *SessionStore
+	config                *config.Config
+	metrics               *metrics.Metrics
+	version               string
+	smtpTestMu            sync.Mutex
+	smtpTestLastSent      time.Time
+	pushTestMu            sync.Mutex
+	pushTestLastSent      time.Time
+	discordTestMu         sync.Mutex
+	discordTestLastSent   time.Time
+	rateLimiter           *LoginRateLimiter // Per-IP rate limiting for login attempts
+	apiIntegrationsCache  apiIntegrationResponseCache
 }
 
 // DefaultCodexAccountID is the default account ID for single-account setups.
