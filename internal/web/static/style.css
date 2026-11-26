@@ -2831,9 +2831,12 @@ body.all-density-comfortable .provider-kpi-card {
   font-weight: 600;
 }
 
+.modal-chart {
+  margin-block-end: 24px;
+}
+
 .modal-chart-container {
-  height: 240px;
-  margin-bottom: 24px;
+  height: clamp(210px, 30vw, 280px);
   position: relative;
 }
 
