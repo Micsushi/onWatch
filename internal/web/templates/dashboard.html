@@ -1,12 +1,26 @@
 {{define "content"}}
 <div class="app" data-poll-interval="{{.PollIntervalSec}}" data-provider="{{.CurrentProvider}}">
     <header class="app-header">
-        <a href="#" class="header-brand" id="scroll-top" aria-label="Scroll to top">
-            <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 2v20M2 12h20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07"/>
-            </svg>
-            <span class="brand-text">onWatch</span>
-        </a>
+        <div class="header-identity">
+            <a href="#" class="header-brand" id="scroll-top" aria-label="Scroll to top">
+                <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2v20M2 12h20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07"/>
+                </svg>
+                <span class="brand-text">onWatch</span>
+            </a>
+            {{if ne .CurrentProvider "subscription-value"}}
+            <div class="header-actions">
+                <div class="dashboard-refresh-status" id="dashboard-refresh-status" role="status" aria-live="polite" aria-atomic="true" hidden>
+                    <span class="loading-spinner tiny" aria-hidden="true"></span>
+                    <span class="dashboard-refresh-message" id="dashboard-refresh-message">Updating data...</span>
+                </div>
+                <div class="header-meta">
+                    <span class="last-updated" id="last-updated">Last updated: --:--:--</span>
+                    <span class="status-indicator" id="status-dot" aria-label="Connection status"></span>
+                </div>
+            </div>
+            {{end}}
+        </div>
         {{if gt (len .Providers) 1}}
         <div class="provider-tabs" id="provider-tabs" role="tablist" aria-label="Select provider">
             {{range .Providers}}
@@ -19,27 +33,6 @@
         {{end}}
         {{if eq .CurrentProvider "codex"}}
         <script type="application/json" id="codex-dashboard-profiles">{{.CodexProfiles}}</script>
-        {{end}}
-        {{if .DashboardAccounts}}{{template "dashboard-account-picker" .}}{{end}}
-        <div class="codex-profile-dropdown" id="minimax-profile-dropdown" style="display: none;">
-            <button class="codex-profile-trigger" id="minimax-profile-trigger" aria-haspopup="listbox" aria-expanded="false">
-                <span class="codex-profile-label" id="minimax-profile-label">Account</span>
-                <svg class="codex-profile-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
-            </button>
-            <ul class="codex-profile-menu" id="minimax-profile-menu" role="listbox" aria-label="Select MiniMax account"></ul>
-        </div>
-        {{if ne .CurrentProvider "subscription-value"}}
-        <div class="header-actions">
-            <div class="dashboard-refresh-status" id="dashboard-refresh-status" role="status" aria-live="polite" aria-atomic="true" hidden>
-                <span class="loading-spinner tiny" aria-hidden="true"></span>
-                <span class="dashboard-refresh-message" id="dashboard-refresh-message">Updating data...</span>
-            </div>
-            <div class="header-meta">
-                <span class="last-updated" id="last-updated">Last updated: --:--:--</span>
-                <span class="status-indicator" id="status-dot" aria-label="Connection status"></span>
-            </div>
-        </div>
-
         {{end}}
         <div class="header-controls">
             {{if ne .CurrentProvider "subscription-value"}}
@@ -100,6 +93,10 @@
         {{else}}
         <div class="welcome-banner">
             <h1 class="welcome-title">{{if and .DashboardAccounts (eq .CurrentProvider "antigravity")}}Antigravity provider dashboard{{else}}Dashboard{{end}}</h1>
+            {{if .DashboardAccounts}}{{template "dashboard-account-picker" .}}{{end}}
+            {{if eq .CurrentProvider "minimax"}}
+            <select class="dashboard-minimax-picker" id="minimax-profile-select" aria-label="MiniMax account" hidden></select>
+            {{end}}
         </div>
 
         {{if eq .CurrentProvider "both"}}
