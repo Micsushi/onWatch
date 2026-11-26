@@ -908,7 +908,7 @@ function platformCostPayloadRequestKey(provider, range, scope = 'platformCost') 
   return `${provider || ''}:${rangeKey}`;
 }
 
-async function fetchPlatformCostPayload(provider, range, signal, scope = 'platformCost', queryOverride = '') {
+async function fetchPlatformCostPayload(provider, range, signal, scope = 'platformCost', queryOverride = '', onHistory) {
   range = normalizePlatformCostRange(range);
   const requestKey = platformCostPayloadRequestKey(provider, range, scope);
   const existing = State.platformCostPayloadInflight[requestKey];
@@ -917,21 +917,26 @@ async function fetchPlatformCostPayload(provider, range, signal, scope = 'platfo
   const request = (async () => {
     const integration = platformCostIntegrationNames[provider] || '';
     const query = queryOverride || platformCostHistoryRequestQuery(range, scope);
-    const requests = [
-      authFetch(`${API_BASE}/api/api-integrations/sessions?${query}&integration=${encodeURIComponent(integration)}&includeSessions=false`, { signal }),
-      authFetch(`${API_BASE}/api/api-integrations/history?${query}&integration=${encodeURIComponent(integration)}`, { signal }),
-    ];
-    const [sessionRes, bucketRes] = await Promise.all(requests);
-    if (!sessionRes.ok && !bucketRes.ok) {
+    const sessions = authFetch(`${API_BASE}/api/api-integrations/sessions?${query}&integration=${encodeURIComponent(integration)}&includeSessions=false`, { signal });
+    const history = authFetch(`${API_BASE}/api/api-integrations/history?${query}&integration=${encodeURIComponent(integration)}`, { signal }).then(async response => {
+      if (!response.ok) return null;
+      const payload = {
+        apiHistory: await response.json(),
+        usesArchivedData: response.headers.get('X-OnWatch-Archived-Data') === 'true',
+      };
+      if (!signal.aborted) onHistory?.(payload);
+      return payload;
+    });
+    const [sessionRes, bucketPayload] = await Promise.all([sessions, history]);
+    if (!sessionRes.ok && !bucketPayload) {
       throw new Error('Failed to fetch cost history');
     }
     let sessionHistory = {};
     let sessionTotals = {};
     let sessionModels = {};
-    let apiHistory = null;
-    let usesArchivedData = false;
+    let usesArchivedData = Boolean(bucketPayload?.usesArchivedData);
     if (sessionRes.ok) {
-      usesArchivedData = sessionRes.headers.get('X-OnWatch-Archived-Data') === 'true';
+      usesArchivedData = usesArchivedData || sessionRes.headers.get('X-OnWatch-Archived-Data') === 'true';
       const sessionData = await sessionRes.json();
       sessionTotals = sessionData && typeof sessionData === 'object' ? (sessionData._totals || {}) : {};
       sessionModels = sessionData && typeof sessionData === 'object' ? (sessionData._models || {}) : {};
@@ -941,11 +946,7 @@ async function fetchPlatformCostPayload(provider, range, signal, scope = 'platfo
       }
       sessionHistory = sessionData || {};
     }
-    if (bucketRes && bucketRes.ok) {
-      usesArchivedData = usesArchivedData || bucketRes.headers.get('X-OnWatch-Archived-Data') === 'true';
-      apiHistory = await bucketRes.json();
-    }
-    return { sessionHistory, sessionTotals, sessionModels, apiHistory, usesArchivedData };
+    return { sessionHistory, sessionTotals, sessionModels, apiHistory: bucketPayload?.apiHistory || null, usesArchivedData };
   })();
 
   State.platformCostPayloadInflight[requestKey] = request;
@@ -8758,7 +8759,7 @@ function getPlatformCostRangeTotals(provider, range, rows) {
     };
   }
   const entry = getPlatformCostEntry(provider);
-  if (selectedRange === 'all' && entry) {
+  if (selectedRange === 'all' && entry && !rows?.length) {
     return {
       cost: entry.totalCostUsd == null ? null : Number(entry.totalCostUsd),
       unpricedTokens: null,
@@ -8794,7 +8795,18 @@ function platformCostJobIsSelected(job) {
 }
 
 async function runPlatformCostRefreshJob(job, signal) {
-  const payload = await fetchPlatformCostPayload(job.provider, job.range, signal, job.scope, job.query);
+  const showHistory = history => {
+    if (job.scope !== 'platformCost' || !platformCostJobIsSelected(job)) return;
+    const showingSelectedRange = State.platformCostHistoryRange === job.range
+      && (job.range !== 'custom' || (State.platformCostHistoryWindowStart === job.windowStart
+        && State.platformCostHistoryWindowEnd === job.windowEnd));
+    if (showingSelectedRange) return;
+    applyPlatformCostHistoryPayload(job.range, {
+      ...history, windowStart: job.windowStart, windowEnd: job.windowEnd,
+    });
+    renderPlatformCostChart(job.provider, job.range);
+  };
+  const payload = await fetchPlatformCostPayload(job.provider, job.range, signal, job.scope, job.query, showHistory);
   if (signal.aborted) return;
   payload.windowStart = job.windowStart;
   payload.windowEnd = job.windowEnd;

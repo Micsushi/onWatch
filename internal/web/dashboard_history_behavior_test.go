@@ -1381,3 +1381,36 @@ assert(!allFreshness.textContent.includes('Stale data'), 'All dashboard stale la
 
 	runDashboardNodeTest(t, script)
 }
+
+func TestCostChartGetsBucketsBeforeModelBreakdown(t *testing.T) {
+	t.Parallel()
+	source := dashboardAppSource(t)
+	fetch := dashboardJavaScriptBetween(t, source, "async function fetchPlatformCostPayload(", "window.addEventListener('pagehide'")
+	runDashboardNodeTest(t, fmt.Sprintf(`
+const assert = require('node:assert/strict');
+const API_BASE = '/api';
+const State = { platformCostPayloadInflight: {} };
+const platformCostIntegrationNames = { codex: 'Codex CLI' };
+function normalizePlatformCostRange(range) { return range; }
+function platformCostPayloadRequestKey() { return 'range'; }
+let finishModels;
+const models = new Promise(resolve => { finishModels = resolve; });
+const chart = { 'Codex CLI': [{ totalTokens: 42 }] };
+const headers = { get: () => null };
+function authFetch(url) {
+  if (url.includes('/sessions?')) return models;
+  return Promise.resolve({ ok: true, headers, json: async () => chart });
+}
+%s
+(async () => {
+  let ready, complete = false;
+  const firstPaint = new Promise(resolve => { ready = resolve; });
+  const all = fetchPlatformCostPayload('codex', '7d', {aborted: false}, 'platformCost', 'range=7d', ready)
+    .then(result => { complete = true; return result; });
+  assert.deepEqual((await firstPaint).apiHistory, chart);
+  assert.equal(complete, false);
+  finishModels({ok: true, headers, json: async () => ({_totals: {'Codex CLI': {totalTokens:42}}})});
+  assert.equal((await all).sessionTotals['Codex CLI'].totalTokens, 42);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+`, fetch))
+}
