@@ -100,25 +100,29 @@ assert.equal(dataFor('tokenPerCall').data.at(-1).y,1050/11);
 
 func TestQuotaDetailChartsExposeFailuresAndIgnoreClosedPopups(t *testing.T) {
 	source := dashboardAppSource(t)
-	status := dashboardJavaScriptBetween(t, source, "function setModalChartStatus(", "async function loadAnthropicModalChart(")
-	agy := dashboardJavaScriptBetween(t, source, "async function loadAntigravityModalChart(", "async function loadAntigravityModalCycles(")
-	codex := dashboardJavaScriptBetween(t, source, "async function loadCodexModalChart(", "async function loadCodexModalCycles(")
-	anth := dashboardJavaScriptBetween(t, source, "async function loadAnthropicModalChart(", "async function loadAnthropicModalCycles(")
-	copilot := dashboardJavaScriptBetween(t, source, "async function loadCopilotModalChart(", "async function loadCopilotModalCycles(")
-	generic := dashboardJavaScriptBetween(t, source, "async function loadModalChart(", "async function loadModalCycles(")
+	renderer := dashboardJavaScriptBetween(t, source, "function setModalChartStatus(", "function loadAnthropicModalChart(")
+	agy := dashboardJavaScriptBetween(t, source, "function loadAntigravityModalChart(", "async function loadAntigravityModalCycles(")
+	codex := dashboardJavaScriptBetween(t, source, "function loadCodexModalChart(", "async function loadCodexModalCycles(")
+	anth := dashboardJavaScriptBetween(t, source, "function loadAnthropicModalChart(", "async function loadAnthropicModalCycles(")
+	copilot := dashboardJavaScriptBetween(t, source, "function loadCopilotModalChart(", "async function loadCopilotModalCycles(")
+	generic := dashboardJavaScriptBetween(t, source, "function loadModalChart(", "async function loadModalCycles(")
 	runDashboardNodeTest(t, fmt.Sprintf(`
-const assert=require('assert');const State={currentRange:'7d',currentQuotas:{},antigravityQuotaWindow:'weekly'},API_BASE='';
-const modal={hidden:false},status={setAttribute(){}};
-const canvas={isConnected:true,parentElement:{querySelector(){return status}},getContext(){return this}};
-const document={getElementById(id){return id==='detail-modal'?modal:canvas}};
+const assert=require('assert');const State={currentRange:'7d'},API_BASE='';
+const modal={hidden:false},status={},summary={},canvas={isConnected:true,parentElement:{}};
+const nodes={'detail-modal':modal,'modal-chart-status':status,'modal-chart-summary':summary,'modal-chart':canvas};
+const document={documentElement:{},getElementById(id){return nodes[id]}};
+const anthropicChartColorMap={},codexChartColorMap={},copilotChartColorMap={};
+function getComputedStyle(){return {getPropertyValue(){return ''}}}
 function getThemeColors(){return {}}
 function chartTimeTick(value){return value}
 function computeYMax(){return 100}
-function historyRequestQuery(){return 'range=7d'}
-function codexAccountParam(){return ''}
-function processCappedDataWithGaps(data){return {data,pointRadii:[],gapSegments:new Set()}}
+function selectedChartRange(){return State.currentRange}
+function historyRequestQuery(){return 'range=7d&start=2026-09-01&end=2026-09-08'}
+function codexAccountParam(){return '&account=profile-b'}
+function processCappedDataWithGaps(points){return {data:points.map(p=>({...p,x:new Date(p.x)})),pointRadii:[],gapSegments:new Set()}}
 function getSegmentStyle(){return {}}
-let created=0;class Chart{constructor(ctx,config){created++;assert.equal(config.data.datasets[0].label,'Weekly Gemini')}destroy(){}}
+function formatDateTime(value){return value}
+let created=0,lastChart;class Chart{constructor(ctx,config){created++;lastChart=config}destroy(){}}
 let authFetch=async()=>({ok:false});
 %s
 %s
@@ -127,12 +131,25 @@ let authFetch=async()=>({ok:false});
 %s
 %s
 (async()=>{
- for(const load of [()=>loadCodexModalChart('seven_day'),()=>loadAnthropicModalChart('seven_day'),()=>loadAntigravityModalChart('gemini'),()=>loadCopilotModalChart('premium'),()=>loadModalChart('subscription','synthetic')]){await load();assert(status.textContent.includes('Could not load'));}
- const payload={labels:['2026-09-01'],datasets:[{modelId:'gemini:weekly',windowKind:'weekly',label:'Weekly Gemini',data:[12]}]};
- authFetch=async()=>({ok:true,json:async()=>payload});await loadAntigravityModalChart('gemini');assert.equal(created,1);
- authFetch=async()=>({ok:true,json:async()=>{modal.hidden=true;return payload}});await loadAntigravityModalChart('gemini');assert.equal(created,1,'closed popup must not create a chart');
+ for(const load of [()=>loadCodexModalChart('seven_day'),()=>loadAnthropicModalChart('seven_day'),()=>loadAntigravityModalChart('gemini','weekly'),()=>loadCopilotModalChart('premium'),()=>loadModalChart('subscription','synthetic')]){
+  await load();assert(status.textContent.includes('Could not load'));
+ }
+ const payload={labels:['2026-09-02'],datasets:[{modelId:'gemini:weekly',windowKind:'weekly',data:[12]},{modelId:'gemini:five_hour',windowKind:'five_hour',data:[70]}]};
+ authFetch=async()=>({ok:true,json:async()=>payload});
+ await loadAntigravityModalChart('gemini','unknown');
+ assert.equal(created,0,'missing horizon must not borrow another horizon');
+ assert(status.textContent.includes('No observations'));
+ await loadAntigravityModalChart('gemini','five_hour');assert.equal(created,1);
+ assert.equal(lastChart.data.datasets[0].data[0].y,70);
+ assert.equal(lastChart.options.scales.x.max-lastChart.options.scales.x.min,7*86400000);
+ authFetch=async(url)=>{assert(url.endsWith('&account=profile-b'));return {ok:true,json:async()=>[{capturedAt:'2026-09-02',seven_day:0}]}};
+ await loadCodexModalChart('seven_day');assert.equal(created,2);
+ assert.equal(lastChart.data.datasets[0].data[0].y,0);
+ authFetch=async()=>({ok:true,json:async()=>{modal.hidden=true;return payload}});
+ await loadAntigravityModalChart('gemini','weekly');
+ assert.equal(created,2,'closed popup must not create a chart');
 })().catch(e=>{console.error(e);process.exitCode=1});
-`, status, agy, codex, anth, copilot, generic))
+`, renderer, agy, codex, anth, copilot, generic))
 }
 
 func TestHistoryRequestQueryUsesTargetPresetWindow(t *testing.T) {

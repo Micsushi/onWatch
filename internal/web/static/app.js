@@ -2456,12 +2456,9 @@ function openAnthropicModal(quotaName, providerOverride) {
       </div>
       ${sourceKpi}
     </div>
-    <h3 class="modal-section-title">Usage History</h3>
-    <div class="modal-chart-container">
-      <canvas id="modal-chart"></canvas>
-    </div>
+    ${modalChartMarkup()}
     <h3 class="modal-section-title">Recent Cycles</h3>
-    <div class="table-wrapper">
+    <div class="table-wrapper" role="region" aria-label="Recent cycles" tabindex="0">
       <table class="data-table" id="modal-cycles-table">
         <thead><tr><th>Cycle</th><th>Duration</th><th>Peak %</th><th>Total %</th></tr></thead>
         <tbody id="modal-cycles-tbody"><tr><td colspan="4" class="empty-state">Loading...</td></tr></tbody>
@@ -2478,84 +2475,143 @@ function openAnthropicModal(quotaName, providerOverride) {
   loadAnthropicModalCycles(quotaName);
 }
 
+function modalChartMarkup() {
+  return `<section class="modal-chart" aria-labelledby="modal-chart-title">
+    <h3 class="modal-section-title" id="modal-chart-title">Quota history</h3>
+    <p id="modal-chart-status" class="modal-chart-status empty-state" role="status" hidden></p>
+    <p id="modal-chart-summary" class="sr-only"></p>
+    <div class="modal-chart-container" hidden>
+      <canvas id="modal-chart" role="img" aria-labelledby="modal-title modal-chart-title" aria-describedby="modal-chart-summary"></canvas>
+    </div>
+  </section>`;
+}
+
 function setModalChartStatus(canvas, message) {
   if (!canvas?.isConnected || document.getElementById('detail-modal')?.hidden) return false;
-  let status = canvas.parentElement.querySelector('.modal-chart-status');
-  if (!status) {
-    status = document.createElement('p');
-    status.className = 'modal-chart-status empty-state';
-    status.setAttribute('role', 'status');
-    canvas.parentElement.appendChild(status);
-  }
+  const status = document.getElementById('modal-chart-status');
   status.textContent = message;
   status.hidden = !message;
-  canvas.hidden = Boolean(message);
+  canvas.parentElement.hidden = Boolean(message);
   return true;
 }
 
-async function loadAnthropicModalChart(quotaName) {
-  const ctx = document.getElementById('modal-chart');
-  if (!ctx || typeof Chart === 'undefined') return;
-  if (State.modalChart) { State.modalChart.destroy(); State.modalChart = null; }
+function modalQuotaSeries(records, readValue, color) {
+  return {
+    color,
+    points: Array.isArray(records)
+      ? records.map(record => ({ x: record.capturedAt, y: readValue(record) }))
+      : [],
+  };
+}
 
-  setModalChartStatus(ctx, 'Loading quota history...');
+async function loadQuotaModalChart(provider, readSeries) {
+  const canvas = document.getElementById('modal-chart');
+  if (!canvas) return;
+  if (State.modalChart) {
+    State.modalChart.destroy();
+    State.modalChart = null;
+  }
+  if (typeof Chart === 'undefined') {
+    setModalChartStatus(canvas, 'Charts are unavailable. Reload the dashboard to retry.');
+    return;
+  }
+  setModalChartStatus(canvas, 'Loading quota history…');
 
-  const range = State.currentRange || DEFAULT_CHART_RANGE;
-  const rangeKey = range.toLowerCase();
-  const timeUnit = ['7d', '30d', '15d'].includes(rangeKey) ? 'day' : 'hour';
-
+  const range = selectedChartRange();
+  const query = historyRequestQuery(range);
+  const account = provider === 'codex' ? codexAccountParam() : '';
   try {
-    const res = await authFetch(`${API_BASE}/api/history?${historyRequestQuery(range)}&provider=anthropic`);
+    const res = await authFetch(`${API_BASE}/api/history?${query}&provider=${provider}${account}`);
     if (!res.ok) throw new Error('Quota history unavailable');
     const data = await res.json();
-    if (document.getElementById('modal-chart') !== ctx || !setModalChartStatus(ctx, '')) return;
-    if (!Array.isArray(data) || data.length === 0) {setModalChartStatus(ctx, 'No quota history in this range.');return;}
+    if (!canvas.isConnected || document.getElementById('detail-modal')?.hidden) return;
 
+    const { color, points } = readSeries(data);
+    const processed = processCappedDataWithGaps(points, range);
+    const observed = processed.data.filter(point => Number.isFinite(point.y));
+    if (observed.length === 0) {
+      setModalChartStatus(canvas, 'No observations for this quota in the selected range.');
+      return;
+    }
+
+    const params = new URLSearchParams(query);
+    const bounds = range === 'all' ? {} : {
+      min: Date.parse(params.get('start')),
+      max: Date.parse(params.get('end')),
+    };
+    const span = bounds.max - bounds.min || observed.at(-1).x - observed[0].x;
+    const unit = span > 48 * 3600000 ? 'day' : span > 2 * 3600000 ? 'hour' : 'minute';
     const colors = getThemeColors();
-    const rawData = data.map(d => ({ x: new Date(d.capturedAt), y: d[quotaName] ?? null }));
-    const processed = processCappedDataWithGaps(rawData, range);
-    const yMax = computeYMax([{ data: processed.data }]);
+    const peak = observed.reduce((max, point) => Math.max(max, point.y), 0);
+    const latest = observed.at(-1);
+    document.getElementById('modal-chart-summary').textContent =
+      `${observed.length} readings. Peak ${peak.toFixed(1)}%. Latest ${latest.y.toFixed(1)}% on ${formatDateTime(latest.x.toISOString())}.`;
+    setModalChartStatus(canvas, '');
 
-    State.modalChart = new Chart(ctx, {
+    State.modalChart = new Chart(canvas, {
       type: 'line',
       data: {
-        datasets: [(() => { const c = anthropicChartColorMap[quotaName] || { border: '#D97706', bg: 'rgba(217, 119, 6, 0.08)' }; return {
-          label: anthropicDisplayNames[quotaName] || quotaName,
+        datasets: [{
           data: processed.data,
-          borderColor: c.border,
-          backgroundColor: c.bg,
-          fill: processed.gapSegments.size === 0,
+          borderColor: color,
           tension: 0,
           borderWidth: 2.5,
-          pointRadius: processed.pointRadii,
+          pointRadius: observed.length === 1 ? 3 : processed.pointRadii,
           pointHoverRadius: 5,
+          fill: false,
           spanGaps: false,
-          segment: getSegmentStyle(processed.gapSegments, c.border)
-        }; })()]
+          segment: getSegmentStyle(processed.gapSegments, color),
+        }],
       },
       options: {
-        responsive: true, maintainAspectRatio: false,
+        responsive: true,
+        maintainAspectRatio: false,
         animation: false,
         plugins: {
           legend: { display: false },
-          tooltip: { backgroundColor: colors.surfaceContainer, titleColor: colors.onSurface, bodyColor: colors.text, borderColor: colors.outline, borderWidth: 1, callbacks: { label: c => `${c.parsed.y.toFixed(1)}%` } }
+          tooltip: {
+            backgroundColor: colors.surfaceContainer, titleColor: colors.onSurface,
+            bodyColor: colors.text, borderColor: colors.outline, borderWidth: 1,
+            callbacks: {
+              title: items => items.length ? formatDateTime(new Date(items[0].parsed.x).toISOString()) : '',
+              label: item => `${item.parsed.y.toFixed(1)}% used`,
+            },
+          },
         },
         scales: {
-          x: { type: 'time', time: { unit: timeUnit, displayFormats: { minute: 'HH:mm', hour: ['7d', '30d', '15d', '24h', '3d'].includes(rangeKey) ? 'MMM d, HH:mm' : 'HH:mm', day: 'MMM d' } }, grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, maxTicksLimit: 6, autoSkipPadding: 16, source: 'auto', callback: chartTimeTick } },
-          y: { grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, callback: v => v + '%' }, min: 0, max: yMax }
-        }
-      }
+          x: {
+            ...bounds,
+            type: 'time', time: { unit },
+            grid: { display: false },
+            ticks: { color: colors.text, maxTicksLimit: 6, autoSkipPadding: 12, callback: chartTimeTick },
+          },
+          y: {
+            min: 0, max: computeYMax([{ data: observed }]),
+            grid: { color: colors.grid },
+            ticks: { color: colors.text, callback: value => `${value}%` },
+          },
+        },
+      },
     });
-  } catch (err) {setModalChartStatus(ctx, 'Could not load quota history. Close and reopen details to retry.');}
+  } catch {
+    setModalChartStatus(canvas, 'Could not load quota history. Close and reopen details to retry.');
+  }
 }
 
+function loadAnthropicModalChart(quotaName) {
+  const color = anthropicChartColorMap[quotaName]?.border || '#D97706';
+  return loadQuotaModalChart('anthropic', records => modalQuotaSeries(records, record => record[quotaName], color));
+}
+
+
 async function loadAnthropicModalCycles(quotaName) {
+  const tbody = document.getElementById('modal-cycles-tbody');
+  if (!tbody) return;
   try {
     const res = await authFetch(`${API_BASE}/api/cycles?type=${quotaName}&provider=anthropic`);
     if (!res.ok) return;
     const cycles = await res.json();
-    const tbody = document.getElementById('modal-cycles-tbody');
-    if (!tbody) return;
+    if (!tbody.isConnected || document.getElementById('detail-modal')?.hidden) return;
     const recent = cycles.slice(0, 5);
     if (recent.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No cycles yet.</td></tr>';
@@ -2880,9 +2936,7 @@ function openCopilotModal(quotaName, providerOverride) {
         <span class="modal-stat-value">${data.timeUntilResetSeconds > 0 ? formatDuration(data.timeUntilResetSeconds) : '--'}</span>
       </div>
     </div>
-    <div class="modal-chart-container">
-      <canvas id="modal-chart" height="200"></canvas>
-    </div>
+    ${modalChartMarkup()}
     <h4 class="modal-section-title">Recent Cycles</h4>
     <table class="modal-cycles-table">
       <thead><tr><th>Cycle</th><th>Duration</th><th>Peak Used</th><th>Total Delta</th></tr></thead>
@@ -2898,83 +2952,21 @@ function openCopilotModal(quotaName, providerOverride) {
   loadCopilotModalCycles(quotaName);
 }
 
-async function loadCopilotModalChart(quotaName) {
-  const canvas = document.getElementById('modal-chart');
-  if (!canvas || typeof Chart === 'undefined') return;
-  setModalChartStatus(canvas, 'Loading quota history...');
-  const range = State.currentRange || DEFAULT_CHART_RANGE;
-  const rangeKey = range.toLowerCase();
-  const timeUnit = ['7d', '30d', '15d'].includes(rangeKey) ? 'day' : 'hour';
-  try {
-    const res = await authFetch(`${API_BASE}/api/history?${historyRequestQuery(range)}&provider=copilot`);
-    if (!res.ok) throw new Error('Quota history unavailable');
-    const history = await res.json();
-    if (document.getElementById('modal-chart') !== canvas || !setModalChartStatus(canvas, '')) return;
-    if (!history || history.length === 0) {setModalChartStatus(canvas, 'No quota history in this range.');return;}
-
-    // Extract data points for this quota
-    const data = history.filter(h => {
-      if (!h.quotas) return false;
-      return h.quotas.some(q => q.name === quotaName);
-    }).map(h => {
-      const q = h.quotas.find(q => q.name === quotaName);
-      return { capturedAt: h.capturedAt, usagePercent: q ? q.usagePercent : 0 };
-    });
-
-    if (data.length === 0) {setModalChartStatus(canvas, 'No quota history in this range.');return;}
-    const ctx = canvas.getContext('2d');
-
-    // Clean up existing chart if any
-    if (State.modalChart) {
-      State.modalChart.destroy();
-      State.modalChart = null;
-    }
-
-    const colors = getThemeColors();
-    const rawData = data.map(d => ({ x: new Date(d.capturedAt), y: d.usagePercent }));
-    const processed = processCappedDataWithGaps(rawData, range);
-    const yMax = computeYMax([{ data: processed.data }]);
-
-    State.modalChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        datasets: [(() => { const c = copilotChartColorMap[quotaName] || { border: '#6e40c9', bg: 'rgba(110, 64, 201, 0.08)' }; return {
-          label: copilotDisplayNames[quotaName] || quotaName,
-          data: processed.data,
-          borderColor: c.border,
-          backgroundColor: c.bg,
-          fill: processed.gapSegments.size === 0,
-          tension: 0,
-          borderWidth: 2.5,
-          pointRadius: processed.pointRadii,
-          pointHoverRadius: 5,
-          spanGaps: false,
-          segment: getSegmentStyle(processed.gapSegments, c.border)
-        }; })()]
-      },
-      options: {
-        responsive: true, maintainAspectRatio: false,
-        animation: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: { backgroundColor: colors.surfaceContainer, titleColor: colors.onSurface, bodyColor: colors.text, borderColor: colors.outline, borderWidth: 1, callbacks: { label: c => `${c.parsed.y.toFixed(1)}%` } }
-        },
-        scales: {
-          x: { type: 'time', time: { unit: timeUnit, displayFormats: { minute: 'HH:mm', hour: ['7d', '30d', '15d', '24h', '3d'].includes(rangeKey) ? 'MMM d, HH:mm' : 'HH:mm', day: 'MMM d' } }, grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, maxTicksLimit: 6, autoSkipPadding: 16, source: 'auto', callback: chartTimeTick } },
-          y: { grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, callback: v => v + '%' }, min: 0, max: yMax }
-        }
-      }
-    });
-  } catch (err) {setModalChartStatus(canvas, 'Could not load quota history. Close and reopen details to retry.');}
+function loadCopilotModalChart(quotaName) {
+  const color = copilotChartColorMap[quotaName]?.border || '#6e40c9';
+  return loadQuotaModalChart('copilot', records => modalQuotaSeries(records, record =>
+    record.quotas?.find(quota => quota.name === quotaName)?.usagePercent, color));
 }
 
+
 async function loadCopilotModalCycles(quotaName) {
+  const tbody = document.getElementById('modal-cycles-tbody');
+  if (!tbody) return;
   try {
     const res = await authFetch(`${API_BASE}/api/cycles?type=${quotaName}&provider=copilot`);
     if (!res.ok) return;
     const cycles = await res.json();
-    const tbody = document.getElementById('modal-cycles-tbody');
-    if (!tbody) return;
+    if (!tbody.isConnected || document.getElementById('detail-modal')?.hidden) return;
     const recent = cycles.slice(0, 5);
     if (recent.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No cycles yet.</td></tr>';
@@ -3508,8 +3500,9 @@ function getQuotaStatus(percent) {
 
 // Antigravity quota detail modal
 function openAntigravityModal(groupKey, providerOverride) {
-  const key = `antigravity-${groupKey}`;
-  const data = State.currentQuotas[key];
+  const isGemini = providerOverride === 'gemini';
+  const provider = isGemini ? 'gemini' : 'antigravity';
+  const data = State.currentQuotas[`${provider}-${groupKey}`];
   if (!data) return;
 
   const modal = document.getElementById('detail-modal');
@@ -3560,91 +3553,48 @@ function openAntigravityModal(groupKey, providerOverride) {
         <span class="modal-stat-value">${data.timeUntilResetSeconds > 0 ? formatDuration(data.timeUntilResetSeconds) : '--'}</span>
       </div>
     </div>
-    <div class="modal-chart-container">
-      <canvas id="modal-chart" height="200"></canvas>
-    </div>
+    ${modalChartMarkup()}
     ${windowRows}
-    <h4 class="modal-section-title">Recent Cycles</h4>
+    ${isGemini ? '' : `<h4 class="modal-section-title">Recent Cycles</h4>
     <table class="modal-cycles-table">
       <thead><tr><th>Cycle</th><th>Duration</th><th>Peak Used</th><th>Total Delta</th></tr></thead>
       <tbody id="modal-cycles-tbody"><tr><td colspan="4">Loading...</td></tr></tbody>
-    </table>
+    </table>`}
   `;
 
   if (modal.hidden) State.modalReturnFocus = document.activeElement;
   modal.hidden = false;
   modal.querySelector('.modal-close')?.focus();
 
-  loadAntigravityModalChart(groupKey);
-  loadAntigravityModalCycles(groupKey);
+  if (isGemini) {
+    loadQuotaModalChart(provider, records => modalQuotaSeries(records, record => record[groupKey], '#6e40c9'));
+  } else {
+    loadAntigravityModalChart(groupKey, data.windowKind || State.antigravityQuotaWindow);
+    loadAntigravityModalCycles(groupKey);
+  }
 }
 
-async function loadAntigravityModalChart(groupKey) {
-  const canvas = document.getElementById('modal-chart');
-  if (!canvas || typeof Chart === 'undefined') return;
-  setModalChartStatus(canvas, 'Loading quota history...');
-  const range = State.currentRange || DEFAULT_CHART_RANGE;
-  const rangeKey = range.toLowerCase();
-  const timeUnit = ['7d', '30d', '15d'].includes(rangeKey) ? 'day' : 'hour';
-  const colors = getThemeColors();
-  try {
-    const res = await authFetch(`${API_BASE}/api/history?${historyRequestQuery(range)}&provider=antigravity`);
-    if (!res.ok) throw new Error('Quota history unavailable');
-    const data = await res.json();
-    if (document.getElementById('modal-chart') !== canvas || !setModalChartStatus(canvas, '')) return;
-    const ctx = canvas.getContext('2d');
-
-    // Filter to the selected logical quota group dataset
-    const windowKind = State.currentQuotas[`antigravity-${groupKey}`]?.windowKind || State.antigravityQuotaWindow;
-    const candidates = (data.datasets || []).filter(ds => ds.modelId === groupKey || ds.modelId.startsWith(groupKey+':'));
-    const modelDataset = candidates.find(ds => ds.windowKind === windowKind) || candidates[0];
-    if (!modelDataset) {setModalChartStatus(canvas, 'No quota history in this range.');return;}
-
-    if (State.modalChart) State.modalChart.destroy();
-
-    const labels = data.labels || [];
-    const rawData = (modelDataset.data || []).map((y, i) => ({ x: new Date(labels[i]), y }));
-    const processed = processCappedDataWithGaps(rawData, range);
-    const borderColor = modelDataset.borderColor || '#6e40c9';
-
-    State.modalChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        datasets: [{
-          label: modelDataset.label || groupKey,
-          data: processed.data,
-          borderColor: borderColor,
-          backgroundColor: 'rgba(110, 64, 201, 0.1)',
-          tension: 0,
-          borderWidth: 2.5,
-          pointRadius: processed.pointRadii,
-          pointHoverRadius: 5,
-          fill: false,
-          spanGaps: false,
-          segment: getSegmentStyle(processed.gapSegments, borderColor)
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: false,
-        plugins: { legend: { display: false } },
-        scales: {
-          x: { type: 'time', time: { unit: timeUnit, displayFormats: { minute: 'HH:mm', hour: ['7d', '30d', '15d', '24h', '3d'].includes(rangeKey) ? 'MMM d, HH:mm' : 'HH:mm', day: 'MMM d' } }, grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, maxTicksLimit: 6, autoSkipPadding: 16, source: 'auto', callback: chartTimeTick }, title: { display: true, text: 'Time' } },
-          y: { beginAtZero: true, max: computeYMax([{ data: processed.data }]), title: { display: true, text: 'Quota used (%)' } }
-        }
-      }
-    });
-  } catch (err) {setModalChartStatus(canvas, 'Could not load quota history. Close and reopen details to retry.');}
+function loadAntigravityModalChart(groupKey, windowKind) {
+  return loadQuotaModalChart('antigravity', data => {
+    const candidates = (data.datasets || []).filter(series =>
+      series.modelId === groupKey || series.modelId?.startsWith(groupKey + ':'));
+    const series = windowKind ? candidates.find(series => series.windowKind === windowKind) : candidates[0];
+    return {
+      color: series?.borderColor || '#6e40c9',
+      points: (series?.data || []).map((y, i) => ({ x: data.labels?.[i], y })),
+    };
+  });
 }
+
 
 async function loadAntigravityModalCycles(groupKey) {
+  const tbody = document.getElementById('modal-cycles-tbody');
+  if (!tbody) return;
   try {
     const res = await authFetch(`${API_BASE}/api/cycle-overview?groupBy=${groupKey}&provider=antigravity`);
     if (!res.ok) return;
     const data = await res.json();
-    const tbody = document.getElementById('modal-cycles-tbody');
-    if (!tbody || !data.cycles) return;
+    if (!tbody.isConnected || document.getElementById('detail-modal')?.hidden || !data.cycles) return;
 
     if (data.cycles.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No cycles recorded yet</td></tr>';
@@ -3926,12 +3876,9 @@ function openCodexModal(quotaName, providerOverride) {
         <div class="modal-kpi-label">Until Reset</div>
       </div>
     </div>
-    <h3 class="modal-section-title">Usage History</h3>
-    <div class="modal-chart-container">
-      <canvas id="modal-chart"></canvas>
-    </div>
+    ${modalChartMarkup()}
     <h3 class="modal-section-title">Recent Cycles</h3>
-    <div class="table-wrapper">
+    <div class="table-wrapper" role="region" aria-label="Recent cycles" tabindex="0">
       <table class="data-table" id="modal-cycles-table">
         <thead><tr><th>Cycle</th><th>Duration</th><th>Peak %</th><th>Total %</th></tr></thead>
         <tbody id="modal-cycles-tbody"><tr><td colspan="4" class="empty-state">Loading...</td></tr></tbody>
@@ -3947,69 +3894,20 @@ function openCodexModal(quotaName, providerOverride) {
   loadCodexModalCycles(quotaName);
 }
 
-async function loadCodexModalChart(quotaName) {
-  const ctx = document.getElementById('modal-chart');
-  if (!ctx || typeof Chart === 'undefined') return;
-  if (State.modalChart) { State.modalChart.destroy(); State.modalChart = null; }
-
-  setModalChartStatus(ctx, 'Loading quota history...');
-
-  const range = State.currentRange || DEFAULT_CHART_RANGE;
-  const rangeKey = range.toLowerCase();
-  const timeUnit = ['7d', '30d', '15d'].includes(rangeKey) ? 'day' : 'hour';
-
-  try {
-    const res = await authFetch(`${API_BASE}/api/history?${historyRequestQuery(range)}&provider=codex${codexAccountParam()}`);
-    if (!res.ok) throw new Error('Quota history unavailable');
-    const data = await res.json();
-    if (document.getElementById('modal-chart') !== ctx || !setModalChartStatus(ctx, '')) return;
-    if (!Array.isArray(data) || data.length === 0) {setModalChartStatus(ctx, 'No quota history in this range.');return;}
-
-    const colors = getThemeColors();
-    const rawData = data.map(d => ({ x: new Date(d.capturedAt), y: d[quotaName] ?? null }));
-    const processed = processCappedDataWithGaps(rawData, range);
-    const yMax = maxVal <= 0 ? 10 : maxVal < 5 ? 10 : Math.min(Math.max(Math.ceil((maxVal * 1.2) / 5) * 5, 10), 100);
-
-    State.modalChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        datasets: [(() => { const c = codexChartColorMap[quotaName] || { border: '#0EA5E9', bg: 'rgba(14, 165, 233, 0.08)' }; return {
-          label: codexDisplayNames[quotaName] || quotaName,
-          data: processed.data,
-          borderColor: c.border,
-          backgroundColor: c.bg,
-          fill: processed.gapSegments.size === 0,
-          tension: 0,
-          borderWidth: 2.5,
-          pointRadius: processed.pointRadii,
-          pointHoverRadius: 5,
-          spanGaps: false,
-          segment: getSegmentStyle(processed.gapSegments, c.border)
-        }; })()]
-      },
-      options: {
-        responsive: true, maintainAspectRatio: false,
-        animation: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: { backgroundColor: colors.surfaceContainer, titleColor: colors.onSurface, bodyColor: colors.text, borderColor: colors.outline, borderWidth: 1, callbacks: { label: c => `${c.parsed.y.toFixed(1)}%` } }
-        },
-        scales: {
-          x: { type: 'time', time: { unit: timeUnit, displayFormats: { minute: 'HH:mm', hour: ['7d', '30d', '15d', '24h', '3d'].includes(rangeKey) ? 'MMM d, HH:mm' : 'HH:mm', day: 'MMM d' } }, grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, maxTicksLimit: 6, autoSkipPadding: 16, source: 'auto', callback: chartTimeTick } },
-          y: { grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, callback: v => v + '%' }, min: 0, max: yMax }
-        }
-      }
-    });
-  } catch (err) {setModalChartStatus(ctx, 'Could not load quota history. Close and reopen details to retry.');}
+function loadCodexModalChart(quotaName) {
+  const color = codexChartColorMap[quotaName]?.border || '#0EA5E9';
+  return loadQuotaModalChart('codex', records => modalQuotaSeries(records, record => record[quotaName], color));
 }
 
+
 async function loadCodexModalCycles(quotaName) {
+  const tbody = document.getElementById('modal-cycles-tbody');
+  if (!tbody) return;
   try {
     const res = await authFetch(`${API_BASE}/api/cycles?type=${quotaName}&provider=codex${codexAccountParam()}`);
     if (!res.ok) return;
     const cycles = await res.json();
-    const tbody = document.getElementById('modal-cycles-tbody');
-    if (!tbody) return;
+    if (!tbody.isConnected || document.getElementById('detail-modal')?.hidden) return;
     const recent = cycles.slice(0, 5);
     if (recent.length === 0) {
       tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No cycles yet.</td></tr>';
@@ -10868,13 +10766,10 @@ function openModal(quotaType, providerOverride) {
         <div class="modal-kpi-label">Until Reset</div>
       </div>
     </div>
-    <h3 class="modal-section-title">Usage History</h3>
-    <div class="modal-chart-container">
-      <canvas id="modal-chart"></canvas>
-    </div>
+    ${modalChartMarkup()}
     ${data.insight ? `<h3 class="modal-section-title">Insight</h3><div class="modal-insight">${data.insight}</div>` : ''}
     <h3 class="modal-section-title">Recent Cycles</h3>
-    <div class="table-wrapper">
+    <div class="table-wrapper" role="region" aria-label="Recent cycles" tabindex="0">
       <table class="data-table" id="modal-cycles-table">
         <thead><tr><th>Cycle</th><th>Duration</th><th>Peak</th><th>Total</th><th>Rate</th></tr></thead>
         <tbody id="modal-cycles-tbody"><tr><td colspan="5" class="empty-state">Loading...</td></tr></tbody>
@@ -10892,88 +10787,19 @@ function openModal(quotaType, providerOverride) {
   loadModalCycles(quotaType, effectiveProvider);
 }
 
-async function loadModalChart(quotaType, effectiveProvider) {
-  const ctx = document.getElementById('modal-chart');
-  if (!ctx || typeof Chart === 'undefined') return;
-
-  setModalChartStatus(ctx, 'Loading quota history...');
-
-  // Destroy previous modal chart
-  if (State.modalChart) {
-    State.modalChart.destroy();
-    State.modalChart = null;
-  }
-
-  const range = State.currentRange || DEFAULT_CHART_RANGE;
-  const rangeKey = range.toLowerCase();
-  const timeUnit = ['7d', '30d', '15d'].includes(rangeKey) ? 'day' : 'hour';
-
-  const provider = effectiveProvider || getCurrentProvider();
-  try {
-    const res = await authFetch(`${API_BASE}/api/history?${historyRequestQuery(range)}&provider=${provider}`);
-    if (!res.ok) throw new Error('Quota history unavailable');
-    const data = await res.json();
-    if (document.getElementById('modal-chart') !== ctx || !setModalChartStatus(ctx, '')) return;
-    if (!Array.isArray(data) || data.length === 0) {setModalChartStatus(ctx, 'No quota history in this range.');return;}
-    const historyRows = data;
-    let datasetKey;
-    if (provider === 'zai') {
-      datasetKey = quotaType === 'tokensLimit' ? 'tokensPercent' : quotaType === 'toolCalls' ? 'toolCallsPercent' : 'timePercent';
-    } else {
-      datasetKey = quotaType === 'subscription' ? 'subscriptionPercent' : quotaType === 'search' ? 'searchPercent' : 'toolCallsPercent';
-    }
-    const style = getComputedStyle(document.documentElement);
-    const colorMap = { subscription: style.getPropertyValue('--chart-subscription').trim() || '#0D9488', search: style.getPropertyValue('--chart-search').trim() || '#F59E0B', toolCalls: style.getPropertyValue('--chart-toolcalls').trim() || '#3B82F6', tokensLimit: style.getPropertyValue('--chart-subscription').trim() || '#0D9488', timeLimit: style.getPropertyValue('--chart-search').trim() || '#F59E0B' };
-    const bgMap = { subscription: 'rgba(13,148,136,0.08)', search: 'rgba(245,158,11,0.08)', toolCalls: 'rgba(59,130,246,0.08)', tokensLimit: 'rgba(13,148,136,0.08)', timeLimit: 'rgba(245,158,11,0.08)' };
-
-    const colors = getThemeColors();
-    const rawData = historyRows.map(d => ({ x: new Date(d.capturedAt), y: d[datasetKey] }));
-    const processed = processCappedDataWithGaps(rawData, range);
-
-    const yMax = computeYMax([{ data: processed.data }]);
-
-    State.modalChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        datasets: [{
-          label: (provider === 'zai' ? { tokensLimit: 'Tokens Limit', timeLimit: 'Time Limit', toolCalls: 'Tool Calls' } : quotaNames)[quotaType] || quotaType,
-          data: processed.data,
-          borderColor: colorMap[quotaType] || '#3B82F6',
-          backgroundColor: bgMap[quotaType] || 'rgba(59,130,246,0.08)',
-          fill: processed.gapSegments.size === 0,
-          tension: 0,
-          borderWidth: 2.5,
-          pointRadius: processed.pointRadii,
-          pointHoverRadius: 5,
-          spanGaps: false,
-          segment: getSegmentStyle(processed.gapSegments, colorMap[quotaType] || '#3B82F6')
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: {
-            backgroundColor: colors.surfaceContainer,
-            titleColor: colors.onSurface,
-            bodyColor: colors.text,
-            borderColor: colors.outline,
-            borderWidth: 1,
-            callbacks: { label: c => `${c.parsed.y.toFixed(1)}%` }
-          }
-        },
-        scales: {
-          x: { type: 'time', time: { unit: timeUnit, displayFormats: { minute: 'HH:mm', hour: ['7d', '30d', '15d', '24h', '3d'].includes(rangeKey) ? 'MMM d, HH:mm' : 'HH:mm', day: 'MMM d' } }, grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, maxTicksLimit: 6, autoSkipPadding: 16, source: 'auto', callback: chartTimeTick } },
-          y: { grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, callback: v => v + '%' }, min: 0, max: yMax }
-        }
-      }
-    });
-  } catch (err) {
-    setModalChartStatus(ctx, 'Could not load quota history. Close and reopen details to retry.');
-  }
+function loadModalChart(quotaType, provider) {
+  const field = provider === 'zai'
+    ? { tokensLimit: 'tokensPercent', toolCalls: 'toolCallsPercent', timeLimit: 'timePercent' }[quotaType]
+    : { subscription: 'subscriptionPercent', search: 'searchPercent', toolCalls: 'toolCallsPercent' }[quotaType];
+  const style = getComputedStyle(document.documentElement);
+  const color = quotaType === 'subscription' || quotaType === 'tokensLimit'
+    ? style.getPropertyValue('--chart-subscription').trim()
+    : quotaType === 'search' || quotaType === 'timeLimit'
+      ? style.getPropertyValue('--chart-search').trim()
+      : style.getPropertyValue('--chart-toolcalls').trim();
+  return loadQuotaModalChart(provider, records => modalQuotaSeries(records, record => record[field], color || '#3B82F6'));
 }
+
 
 async function loadModalCycles(quotaType, effectiveProvider) {
   const provider = effectiveProvider || getCurrentProvider();
@@ -10983,14 +10809,15 @@ async function loadModalCycles(quotaType, effectiveProvider) {
   } else {
     apiType = quotaType === 'toolCalls' ? 'toolcall' : quotaType;
   }
+  const tbody = document.getElementById('modal-cycles-tbody');
+  if (!tbody) return;
   try {
     const accountParam = provider === 'codex' ? codexAccountParam() : provider === 'minimax' ? minimaxAccountParam() : '';
     const res = await authFetch(`${API_BASE}/api/cycles?type=${apiType}&provider=${provider}${accountParam}`);
     if (!res.ok) return;
     const cycles = await res.json();
 
-    const tbody = document.getElementById('modal-cycles-tbody');
-    if (!tbody) return;
+    if (!tbody.isConnected || document.getElementById('detail-modal')?.hidden) return;
 
     const recent = cycles.slice(0, 5);
     if (recent.length === 0) {
@@ -11015,7 +10842,7 @@ async function loadModalCycles(quotaType, effectiveProvider) {
 
 function closeModal() {
   const modal = document.getElementById('detail-modal');
-  if (!modal) return;
+  if (!modal || modal.hidden) return;
   modal.hidden = true;
   // Destroy modal chart to free memory
   if (State.modalChart) {
@@ -11023,6 +10850,7 @@ function closeModal() {
     State.modalChart = null;
   }
   const target = State.modalReturnFocus;
+  State.modalReturnFocus = null;
   if (target?.isConnected && target.getClientRects().length) target.focus();
   else document.querySelector('.provider-tab[aria-selected="true"]')?.focus();
 }
@@ -11975,9 +11803,23 @@ function setupCardModals() {
     });
   }
 
-  // ESC to close
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeModal();
+    if (!overlay || overlay.hidden) return;
+    if (e.key === 'Escape') {
+      closeModal();
+      return;
+    }
+    if (e.key !== 'Tab') return;
+    const focusable = [...overlay.querySelectorAll('button:not(:disabled), a[href], [tabindex="0"]')]
+      .filter(element => element.getClientRects().length);
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable.at(-1);
+    const active = document.activeElement;
+    if (!overlay.contains(active) || (e.shiftKey ? active === first : active === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
   });
 }
 
