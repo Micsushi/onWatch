@@ -196,6 +196,7 @@ const State = {
   allProvidersCurrentLoaded: false,
   allProvidersInsights: null,
   allProvidersHistory: null,
+  allProvidersHistoryWindow: null,
   providerVisibility: {},
   providerSettings: {},
   menubarCapabilities: null,
@@ -413,7 +414,7 @@ function getStaleProviderHistory(provider, range, selectionKey, accountOverride)
 }
 
 function pruneLegacyPresetHistoryEntries(cache) {
-  const legacyPresetPattern = /:chart:(?:1h|6h|24h|7d|30d|all):/;
+  const legacyPresetPattern = /:chart:(?:1h|6h|12h|24h|7d|30d|all):/;
   Object.keys(cache).forEach((key) => {
     if (key.startsWith('history:') && legacyPresetPattern.test(key)) {
       delete cache[key];
@@ -1116,7 +1117,6 @@ function renderAccountReadings(panel, provider, current) {
 
 function initDashboardAccountOverview(overview) {
   const provider = getCurrentProvider();
-  const range = document.getElementById('dashboard-account-range');
   const panels = [...overview.querySelectorAll('[data-account]')];
   const history = new Map();
   const refreshBtn = document.getElementById('refresh-btn');
@@ -1126,20 +1126,34 @@ function initDashboardAccountOverview(overview) {
     const canvas = plot.querySelector('canvas');
     const status = panel.querySelector('[data-account-history]');
     if (typeof Chart !== 'undefined') Chart.getChart(canvas)?.destroy();
-    const datasets = buildProviderHistoryDatasets(provider, result.range, result.payload).filter(dataset => datasetsHaveFiniteValue([dataset]));
+    const source = buildProviderHistoryDatasets(provider, result.range, result.payload);
+    const periodMode = isPeriodGraphMode(State.graphMode);
+    const datasets = applyGraphModeToDatasets(source, result.range, State.graphMode, result.start, result.end)
+      .filter(dataset => datasetsHaveFiniteValue([dataset]));
     for (const dataset of datasets) {
-      if (dataset.data.filter(point => point.y != null).length <= 3) dataset.pointRadius = 3;
+      if (!periodMode && dataset.data.filter(point => point.y != null).length <= 3) dataset.pointRadius = 3;
     }
     plot.hidden = !datasets.length || typeof Chart === 'undefined';
-    status.textContent = !datasets.length ? 'No quota observations in this range.'
+    status.textContent = !datasets.length
+      ? (periodMode && datasetsHaveFiniteValue(source)
+        ? 'This range needs two consecutive readings to show usage change.'
+        : 'No quota observations in this range.')
       : typeof Chart === 'undefined' ? 'Chart unavailable.'
-      : datasets.some(dataset => dataset.data.some(point => point.y == null)) ? 'Blank spans mean no readings were collected.' : '';
+      : datasets.some(dataset => dataset.data.some(point => point.y == null))
+        ? (periodMode ? 'Blank periods lack enough readings to calculate usage change.' : 'Blank spans mean no readings were collected.')
+        : '';
     status.hidden = !status.textContent;
     if (plot.hidden) return;
-    const options = buildChartOptions(getThemeColors(), computeYMax(datasets), result.range);
-    options.scales.x.min = Date.parse(result.start);
-    options.scales.x.max = Date.parse(result.end);
-    options.scales.y.title = { display: true, text: 'Quota used (%)', color: getThemeColors().text };
+    const options = buildChartOptions(getThemeColors(), computeYMax(datasets, null, { cap: !periodMode }), result.range, State.graphMode);
+    if (result.range !== 'all') {
+      options.scales.x.min = Date.parse(result.start);
+      options.scales.x.max = Date.parse(result.end);
+    }
+    options.scales.y.title = {
+      display: true,
+      text: periodMode ? 'Observed quota increase (pp)' : 'Quota used (%)',
+      color: getThemeColors().text,
+    };
     new Chart(canvas, { type: 'line', data: { datasets }, options });
   };
   const load = async () => {
@@ -1147,7 +1161,7 @@ function initDashboardAccountOverview(overview) {
     controller = new AbortController();
     const request = controller;
     const timeout = window.setTimeout(() => request.abort(), DASHBOARD_FOREGROUND_FETCH_TIMEOUT_MS);
-    const selected = range.value;
+    const selected = selectedChartRange();
     const period = historyRequestWindow(selected, 'chart');
     const bounds = new URLSearchParams(period);
     setDashboardRefreshState(true, 'Updating account readings…');
@@ -1185,7 +1199,8 @@ function initDashboardAccountOverview(overview) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
   refreshBtn?.addEventListener('click', load);
-  range.addEventListener('change', load);
+  setupGraphHistoryRangeControls(load);
+  setupChartModeSelector(() => history.forEach((result, panel) => draw(panel, result)));
   new MutationObserver(() => history.forEach((result, panel) => draw(panel, result)))
     .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   setInterval(() => { if (!document.hidden) load(); }, REFRESH_INTERVAL);
@@ -1508,12 +1523,12 @@ function isPeriodGraphMode(mode) {
 
 function normalizeChartRange(range) {
   const value = String(range || '').trim().toLowerCase();
-  return ['1h', '6h', '24h', '7d', '30d', 'all', 'custom'].includes(value) ? value : DEFAULT_CHART_RANGE;
+  return ['1h', '6h', '12h', '24h', '7d', '30d', 'all', 'custom'].includes(value) ? value : DEFAULT_CHART_RANGE;
 }
 
 function normalizeStoredChartRange(range) {
   const value = String(range || '').trim().toLowerCase();
-  return ['1h', '6h', '24h', '7d', '30d', 'all', 'custom'].includes(value) ? value : null;
+  return ['1h', '6h', '12h', '24h', '7d', '30d', 'all', 'custom'].includes(value) ? value : null;
 }
 
 function scopedRangeStorageKey(baseKey, provider = getCurrentProvider()) {
@@ -1674,6 +1689,7 @@ function presetHistoryWindow(range, now = new Date()) {
   const durations = {
     '1h': hour,
     '6h': 6 * hour,
+    '12h': 12 * hour,
     '24h': 24 * hour,
     '7d': 7 * 24 * hour,
     '30d': 30 * 24 * hour,
@@ -5560,6 +5576,7 @@ function chartRangeUsageLabel(range) {
   const labels = {
     '1h': 'past 1 hour',
     '6h': 'past 6 hours',
+    '12h': 'past 12 hours',
     '24h': 'past 24 hours',
     '7d': 'past 7 days',
     '15d': 'past 15 days',
@@ -5662,6 +5679,7 @@ function graphRangeDurationMs(
   const durations = {
     '1h': hour,
     '6h': 6 * hour,
+    '12h': 12 * hour,
     '24h': 24 * hour,
     '7d': 7 * 24 * hour,
     '15d': 15 * 24 * hour,
@@ -5853,19 +5871,32 @@ function aggregateDatasetForBuckets(
   const strategy = dataset._barStrategy || 'delta';
   const preserveMissingCoverage = dataset._barStrategy == null;
   const points = (dataset.data || [])
-    .filter(point => point && point.x != null && point.y != null && Number.isFinite(Number(point.y)))
-    .map(point => ({ x: point.x instanceof Date ? point.x : new Date(point.x), y: Number(point.y), weight: point.weight ?? 1 }))
+    .filter(point => point && point.x != null
+      && (point.y == null ? preserveMissingCoverage : Number.isFinite(Number(point.y))))
+    .map(point => ({
+      x: point.x instanceof Date ? point.x : new Date(point.x),
+      y: point.y == null ? null : Number(point.y),
+      weight: point.weight ?? 1,
+    }))
     .filter(point => !Number.isNaN(point.x.getTime()))
     .sort((a, b) => a.x.getTime() - b.x.getTime());
   const intervalMs = graphBucketIntervalMs(range, mode, points, windowStart, windowEnd);
-  const continuityWindowMs = Math.max(intervalMs, getPollIntervalMs() * 2.5);
+  const continuityWindowMs = Math.max(intervalMs, getPollIntervalMs() * 3);
   const buckets = new Map(graphBucketRange(range, points, mode, windowStart, windowEnd)
     .map(bucket => [bucket._bucketKey || bucket.periodStart.toISOString(), bucket]));
-  let previous = strategy === 'delta' && Number.isFinite(Number(dataset._deltaBaseline))
+  let previous = strategy === 'delta' && dataset._deltaBaseline != null && Number.isFinite(Number(dataset._deltaBaseline))
     ? Number(dataset._deltaBaseline)
     : null;
   let previousTime = null;
+  const visibleStart = !preserveMissingCoverage || range === 'all' ? NaN : Date.parse(windowStart);
+  const visibleEnd = !preserveMissingCoverage || range === 'all' ? NaN : Date.parse(windowEnd);
   points.forEach((point) => {
+    if (point.x >= visibleEnd) return;
+    if (preserveMissingCoverage && (point.y == null || point.x < visibleStart)) {
+      previous = point.y;
+      previousTime = point.x.getTime();
+      return;
+    }
     const bucketStart = graphBucketStart(point.x, range, mode, intervalMs);
     if (!bucketStart) return;
     let value = point.y;
@@ -5968,6 +5999,10 @@ function applyGraphModeToDatasets(
       segment: undefined,
     };
   });
+}
+
+function formatChartReading(value) {
+  return value.toLocaleString('en-US', { maximumFractionDigits: 6 });
 }
 
 function formatUsagePercent(value) {
@@ -6150,13 +6185,15 @@ function applyChartGraphMode(chart, range, mode = State.graphMode, bounds = usag
   }
 }
 
-function renderUsageCoverageNote(datasets) {
+function renderUsageCoverageNote(datasets, mode = State.graphMode) {
   const note = document.getElementById('usage-chart-coverage-note');
   if (!note) return;
   const hasCollectionGap = (datasets || []).some(dataset => (dataset.data || [])
-    .some(point => point?._collectionGap));
+    .some(point => point?.y === null));
   note.hidden = !hasCollectionGap;
-  note.textContent = hasCollectionGap ? 'Blank spans mean no samples were collected.' : '';
+  note.textContent = hasCollectionGap
+    ? (isPeriodGraphMode(mode) ? 'Blank periods lack enough readings to calculate usage change.' : 'Blank spans mean no samples were collected.')
+    : '';
 }
 
 function renderUsageAccessibleSummary(datasets, range, mode = State.graphMode) {
@@ -6185,7 +6222,7 @@ function renderUsageAccessibleSummary(datasets, range, mode = State.graphMode) {
       + `${formatValue(Math.min(...values))} minimum, ${formatValue(Math.max(...values))} maximum`;
   }).filter(Boolean);
   const gapCount = (datasets || []).reduce((total, dataset) => total
-    + (dataset.data || []).filter(point => point?._collectionGap).length, 0);
+    + (dataset.data || []).filter(point => point?.y === null).length, 0);
   const resetCount = (datasets || []).reduce((total, dataset) => total
     + (dataset.data || []).filter(point => point?.resetObserved).length, 0);
   const modeLabel = isPeriodGraphMode(mode) ? 'per period' : 'cumulative';
@@ -6265,10 +6302,15 @@ function setMainChartDatasets(datasets, range, options = {}) {
       return;
     }
     if (isAntigravity) renderAntigravityUsageSummary([], mode);
-    else renderUsageSummary([], range, mode);
+    else if (getCurrentProvider() !== 'both') renderUsageSummary([], range, mode);
     renderUsageCoverageNote([]);
     renderUsageAccessibleSummary([], range, mode);
-    setChartEmptyState('usage-chart', true, options.emptyMessage || noUsageMessage(range));
+    const insufficientReadings = isPeriodGraphMode(mode) && datasetsHaveFiniteValue(datasets);
+    setChartEmptyState('usage-chart', true, insufficientReadings
+      ? 'This range needs two consecutive readings to show usage change.'
+      : options.emptyMessage || (getCurrentProvider() === 'openrouter'
+        ? 'No credit-limit percentages are available in this range.'
+        : noUsageMessage(range)));
     updateChartWhenChanged('mainChartRenderSignature', {
       provider: getCurrentProvider(),
       range,
@@ -6288,10 +6330,10 @@ function setMainChartDatasets(datasets, range, options = {}) {
     return;
   }
   setChartEmptyState('usage-chart', false);
-  renderUsageCoverageNote(datasets);
+  renderUsageCoverageNote(chartDatasets, mode);
   const summaryDatasets = isPeriodGraphMode(mode) ? chartDatasets : datasets;
   if (isAntigravity) renderAntigravityUsageSummary(summaryDatasets, mode);
-  else if (getCurrentProvider() !== 'api-integrations') renderUsageSummary(summaryDatasets, range, mode);
+  else if (!['api-integrations', 'both'].includes(getCurrentProvider())) renderUsageSummary(summaryDatasets, range, mode);
   renderUsageAccessibleSummary(chartDatasets, range, mode);
   const nextYMax = computeYMax(chartDatasets, null, { cap });
   const xBounds = options.xBounds || usageChartTimeBounds(range);
@@ -6332,9 +6374,11 @@ function setMainChartDatasets(datasets, range, options = {}) {
 }
 
 function initChart() {
-  if (getCurrentProvider() === 'both') return; // Both mode uses dual charts
   const ctx = document.getElementById('usage-chart');
   if (!ctx || typeof Chart === 'undefined') return;
+  if (getCurrentProvider() === 'both') {
+    document.getElementById('all-providers-container')?.addEventListener('dashboard-accounts-changed', renderAllQuotaHistory);
+  }
 
   Chart.register(crosshairPlugin);
 
@@ -6343,7 +6387,7 @@ function initChart() {
   // Map dataset indices to quota types for visibility toggle
   const provider = getCurrentProvider();
   let defaultDatasets;
-  if (provider === 'api-integrations') {
+  if (provider === 'api-integrations' || provider === 'both') {
     defaultDatasets = [];
   } else if (provider === 'antigravity') {
     defaultDatasets = []; // Antigravity datasets are dynamic - populated when history data arrives
@@ -6447,7 +6491,7 @@ function initChart() {
                 return `${ctx.dataset.label}: ${formatNumber(Number(ctx.parsed.y || 0))}`;
               }
               const unit = isPeriodGraphMode(State.graphMode) ? ' percentage points' : '%';
-              return `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}${unit}`;
+              return `${ctx.dataset.label}: ${formatChartReading(ctx.parsed.y)}${unit}`;
             }
           }
         }
@@ -6497,6 +6541,7 @@ function updateChartTheme() {
     // Re-render both-mode provider cards so Chart.js picks up updated theme tokens.
     if (State.allProvidersCurrent || State.allProvidersInsights || State.allProvidersHistory) {
       renderAllProvidersView();
+      renderAllQuotaHistory();
     } else {
       fetchHistory();
     }
@@ -6564,10 +6609,9 @@ function renderPlatformCostChartForSelectedRange(provider = getCurrentProvider()
 }
 
 function usageLineDataset(label, hiddenKey, rawData, color, range) {
-  const { data, gapSegments, pointRadii } = processDataWithGaps(rawData, range);
+  const { data, gapSegments, pointRadii } = processCappedDataWithGaps(rawData, range);
   const border = color?.border || color || '#0D9488';
   const background = color?.bg || `${border}15`;
-  const hideDensePoints = rawData.length > 100;
   return {
     label,
     data,
@@ -6575,7 +6619,7 @@ function usageLineDataset(label, hiddenKey, rawData, color, range) {
     backgroundColor: background,
     ...graphLineStyle(false),
     fill: gapSegments.size === 0,
-    pointRadius: hideDensePoints ? pointRadii.map(() => 0) : pointRadii,
+    pointRadius: pointRadii,
     hidden: State.hiddenQuotas.has(hiddenKey),
     segment: getSegmentStyle(gapSegments, border),
   };
@@ -6612,7 +6656,6 @@ function buildProviderHistoryDatasets(provider, range, data) {
       ),
       _antigravityWindow: dataset.windowKind || 'unknown',
       fill: false,
-      pointRadius: 0,
       pointHoverRadius: 4,
       borderWidth: 2,
       tension: 0,
@@ -6684,6 +6727,73 @@ function buildProviderHistoryDatasets(provider, range, data) {
   ));
 }
 
+function buildAllQuotaHistoryDatasets(data, range, selections) {
+  const datasets = [];
+  const providers = ['anthropic', 'codex', 'antigravity', 'minimax', 'gemini', 'copilot', 'cursor', 'openrouter', 'synthetic', 'zai'];
+  const colors = ['#14B8A6', '#6366F1', '#F59E0B', '#EC4899', '#38BDF8', '#A855F7', '#22C55E', '#F87171'];
+  const append = (provider, payload, accountName = '') => {
+    const title = [bothProviderNames[provider] || 'OpenRouter', accountName].filter(Boolean).join(' · ');
+    for (const dataset of buildProviderHistoryDatasets(provider, range, payload)) {
+      if (!datasetsHaveFiniteValue([dataset])) continue;
+      const color = colors[datasets.length % colors.length];
+      datasets.push({
+        ...dataset,
+        label: title + ' · ' + dataset.label,
+        borderColor: color,
+        backgroundColor: color,
+        fill: false,
+        hidden: false,
+        segment: undefined,
+      });
+    }
+  };
+  for (const provider of providers) {
+    const accounts = data[provider + 'Accounts'];
+    const selected = selections[provider];
+    if (Array.isArray(accounts)) {
+      for (const account of accounts) {
+        if (selected && !selected.includes(String(account.accountId))) continue;
+        if (account.history) append(provider, account.history, account.accountName);
+      }
+      continue;
+    }
+    if (selected || !data[provider]) continue;
+    const rows = data[provider];
+    if (provider === 'antigravity' || provider === 'copilot') {
+      const names = provider === 'copilot' ? copilotDisplayNames : {};
+      const colorMap = provider === 'copilot' ? copilotChartColorMap : antigravityChartColorMap;
+      const series = buildFlatUsageDatasets(rows, range, provider, names, colorMap, copilotChartColorFallback);
+      // Combined history uses flat rows for these legacy provider-wide responses.
+      for (const dataset of series) {
+        if (!datasetsHaveFiniteValue([dataset])) continue;
+        datasets.push({ ...dataset, label: bothProviderNames[provider] + ' · ' + dataset.label, hidden: false, fill: false });
+      }
+    } else {
+      append(provider, rows);
+    }
+  }
+  return datasets;
+}
+
+function renderAllQuotaHistory() {
+  const window = State.allProvidersHistoryWindow;
+  if (!window || !State.allProvidersHistory) return;
+  if (!State.chart) initChart();
+  const min = Date.parse(window.start);
+  const max = Date.parse(window.end);
+  setMainChartDatasets(
+    buildAllQuotaHistoryDatasets(State.allProvidersHistory, window.range, State.allProviderAccountSelections || {}),
+    window.range,
+    {
+      windowStart: window.start,
+      windowEnd: window.end,
+      xBounds: window.range !== 'all' && Number.isFinite(min) && min < max ? { min, max } : null,
+      preserveExistingOnEmpty: false,
+      emptyMessage: 'No quota observations for the selected providers and accounts.',
+    },
+  );
+}
+
 function usageGraphAccountKey(provider) {
   if (provider === 'codex') return `codex:${State.codexAccount || 1}`;
   if (provider === 'minimax') return `minimax:${State.minimaxAccount || ''}`;
@@ -6701,6 +6811,14 @@ function applyUsageGraphJob(job, payload, options = {}) {
   if (payload.usesArchivedData) noteArchivedHistorySelection(job.range);
   if (job.provider === 'api-integrations' || job.provider === 'both') {
     applyProviderHistoryPayload(job.provider, job.range, payload.data, payload.apiIntegrationsHistory || null);
+    if (job.provider === 'both') {
+      State.allProvidersHistoryWindow = {
+        range: job.range,
+        start: payload.windowStart || job.windowStart,
+        end: payload.windowEnd || job.windowEnd,
+      };
+      renderAllQuotaHistory();
+    }
   } else {
     if (!State.chart) initChart();
     const windowStart = payload.windowStart || job.windowStart;
@@ -6708,7 +6826,7 @@ function applyUsageGraphJob(job, payload, options = {}) {
     const min = Date.parse(windowStart || '');
     const max = Date.parse(windowEnd || '');
     setMainChartDatasets(payload.chartDatasets || [], job.range, {
-      preserveExistingOnEmpty: true,
+      preserveExistingOnEmpty: Boolean(options.stale),
       xBounds: Number.isFinite(min) && Number.isFinite(max) && min < max && job.range !== 'all' ? { min, max } : null,
       windowStart,
       windowEnd,
@@ -6730,7 +6848,8 @@ async function runUsageGraphRefreshJob(job, signal) {
     usesArchivedData = response.headers.get('X-OnWatch-Archived-Data') === 'true';
     data = await response.json();
   } else {
-    const response = await authFetch(`${API_BASE}/api/history?${job.query}&${providerParamFor(job.provider, job.accountKey)}`, { signal });
+    const accounts = job.provider === 'both' ? '&quotaAccounts=1' : '';
+    const response = await authFetch(`${API_BASE}/api/history?${job.query}&${providerParamFor(job.provider, job.accountKey)}${accounts}`, { signal });
     if (!response.ok) throw new Error('Failed to fetch history');
     usesArchivedData = response.headers.get('X-OnWatch-Archived-Data') === 'true';
     data = await response.json();
@@ -6743,6 +6862,7 @@ async function runUsageGraphRefreshJob(job, signal) {
         data,
         apiIntegrationsHistory: cachedCostHistory,
         chartDatasets: null,
+        quotaAccounts: true,
         usesArchivedData,
         windowStart: job.windowStart,
         windowEnd: job.windowEnd,
@@ -6768,6 +6888,7 @@ async function runUsageGraphRefreshJob(job, signal) {
         data,
         apiIntegrationsHistory,
         chartDatasets: null,
+        quotaAccounts: true,
         usesArchivedData,
         windowStart: job.windowStart,
         windowEnd: job.windowEnd,
@@ -6836,7 +6957,7 @@ async function fetchHistory(range, options = {}) {
       cached,
       { stale: Boolean(options.force || !freshCached), ts: cached.ts },
     );
-    if (!options.force && freshCached) {
+    if (!options.force && freshCached && (provider !== 'both' || cached.quotaAccounts)) {
       return;
     }
   }
@@ -8490,7 +8611,11 @@ function processCappedDataWithGaps(dataPoints, range = '6h') {
   // The history endpoint has already sampled the requested window. Preserve
   // every observation it returned, including brief peaks and reset transitions.
   const processed = processDataWithGaps(normalized, range);
-  if (normalized.length > 100) processed.pointRadii = 0;
+  if (normalized.length > 100) {
+    processed.pointRadii = processed.data.map((point, index, points) => (
+      point.y != null && points[index - 1]?.y == null && points[index + 1]?.y == null ? 2 : 0
+    ));
+  }
   return processed;
 }
 
@@ -9437,9 +9562,10 @@ function updateBothCharts(data, range = '6h') {
   });
 }
 
-function buildChartOptions(colors, yMax, range) {
+function buildChartOptions(colors, yMax, range, mode = 'cumulative') {
   const rangeKey = (range || '6h').toLowerCase();
-  const timeUnit = ['7d', '30d', '15d', 'all'].includes(rangeKey) ? 'day' : ['24h', '3d'].includes(rangeKey) ? 'hour' : 'hour';
+  const periodMode = isPeriodGraphMode(mode);
+  const timeUnit = ['7d', '30d', '15d', 'all'].includes(rangeKey) ? 'day' : rangeKey === '1h' ? 'minute' : 'hour';
   const displayFormats = {
     minute: 'HH:mm',
     hour: ['7d', '30d', '15d', '24h', '3d', 'all'].includes(rangeKey) ? 'MMM d, HH:mm' : 'HH:mm',
@@ -9473,7 +9599,7 @@ function buildChartOptions(colors, yMax, range) {
         borderWidth: 1, padding: 12, displayColors: true, usePointStyle: true,
         callbacks: {
           title: items => items && items.length > 0 ? formatPeriodTooltipTitle(items[0]) : '',
-          label: ctx => ctx.parsed.y != null ? `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}%` : null
+          label: ctx => ctx.parsed.y != null ? `${ctx.dataset.label}: ${formatChartReading(ctx.parsed.y)}${periodMode ? ' pp' : '%'}` : null
         }
       }
     },
@@ -9484,7 +9610,7 @@ function buildChartOptions(colors, yMax, range) {
         grid: { color: colors.grid, drawBorder: false },
         ticks: { color: colors.text, maxTicksLimit: 6, autoSkipPadding: 16, source: 'auto', callback: chartTimeTick }
       },
-      y: { grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, callback: v => v + '%' }, min: 0, max: yMax || 100 }
+      y: { grid: { color: colors.grid, drawBorder: false }, ticks: { color: colors.text, callback: v => v + (periodMode ? ' pp' : '%') }, min: 0, max: yMax || 100 }
     }
   };
 }
@@ -9562,7 +9688,7 @@ function updateTimeScale(chart, range) {
     ? (customDuration <= 2 * 60 * 60 * 1000 ? 'minute'
       : customDuration <= 2 * 24 * 60 * 60 * 1000 ? 'hour'
         : 'day')
-    : (['7d', '30d', '15d', 'all'].includes(rangeKey) ? 'day' : 'hour');
+    : (['7d', '30d', '15d', 'all'].includes(rangeKey) ? 'day' : rangeKey === '1h' ? 'minute' : 'hour');
   const timeUnit = isPeriodGraphMode(graphMode)
     ? graphBucketTimeUnit(range, graphMode, points)
     : cumulativeTimeUnit;
@@ -10947,7 +11073,7 @@ function applyCustomHistoryDates(scope, startDate, endDate) {
   return true;
 }
 
-function setupGraphHistoryRangeControls() {
+function setupGraphHistoryRangeControls(reload = reloadGraphHistoryRange) {
   document.querySelectorAll('.graph-history-control[data-history-scope]').forEach(control => {
     const scope = control.dataset.historyScope || 'chart';
     const initialWindow = historyScopeWindow(scope);
@@ -10976,13 +11102,13 @@ function setupGraphHistoryRangeControls() {
           setGraphHistoryRangeError(scope, '');
           syncGraphHistoryRangeControl(scope);
       }
-        reloadGraphHistoryRange(scope);
+        reload(scope);
     });
   });
 
     const onDateChange = () => {
       if (!applyCustomHistoryDates(scope, startInput?.value, endInput?.value)) return;
-      reloadGraphHistoryRange(scope);
+      reload(scope);
     };
     startInput?.addEventListener('change', onDateChange);
     endInput?.addEventListener('change', onDateChange);
@@ -11006,7 +11132,7 @@ function setupAPIIntegrationsMetricSelector() {
   });
 }
 
-function setupChartModeSelector() {
+function setupChartModeSelector(render = () => fetchHistory(selectedChartRange())) {
   const group = document.getElementById('chart-mode-select');
   if (!group) return;
   const setActive = () => {
@@ -11020,7 +11146,7 @@ function setupChartModeSelector() {
     State.graphMode = normalizeGraphMode(button.dataset.graphMode);
     setActive();
     saveGraphMode(State.graphMode);
-    fetchHistory(selectedChartRange());
+    render();
   });
   group.dataset.bound = 'true';
 }

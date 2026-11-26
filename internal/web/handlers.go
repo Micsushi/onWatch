@@ -1180,7 +1180,7 @@ func sanitizeNotificationTestError(err error) string {
 	}
 }
 
-// parseTimeRange parses a time range string (1h, 6h, 24h, 1d, 7d, 30d)
+// parseTimeRange parses a time range string (1h, 6h, 12h, 24h, 1d, 7d, 30d)
 func parseTimeRange(rangeStr string) (time.Duration, error) {
 	if rangeStr == "" {
 		return 6 * time.Hour, nil
@@ -1191,6 +1191,8 @@ func parseTimeRange(rangeStr string) (time.Duration, error) {
 		return time.Hour, nil
 	case "6h":
 		return 6 * time.Hour, nil
+	case "12h":
+		return 12 * time.Hour, nil
 	case "24h", "1d":
 		return 24 * time.Hour, nil
 	case "7d":
@@ -2909,24 +2911,44 @@ func (h *Handler) historyBoth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if providers["antigravity"] && providerTelemetryEnabled(visibility, "antigravity") && h.store != nil {
-		snapshots, err := h.store.QueryAntigravityRange(start, now)
-		if err == nil {
-			step := downsampleStep(len(snapshots), maxChartPoints)
-			last := len(snapshots) - 1
-			antData := make([]map[string]interface{}, 0, min(len(snapshots), maxChartPoints))
-			for i, snap := range snapshots {
-				if step > 1 && i != 0 && i != last && i%step != 0 {
-					continue
-				}
-				entry := map[string]interface{}{
-					"capturedAt": snap.CapturedAt.Format(time.RFC3339),
-				}
-				for _, model := range snap.Models {
-					entry[model.ModelID] = 100 - model.RemainingPercent
-				}
-				antData = append(antData, entry)
+		var accounts []dashboardAccount
+		if r.URL.Query().Get("quotaAccounts") == "1" {
+			accounts = h.dashboardAccounts("antigravity", nil)
+		}
+		histories := make([]map[string]interface{}, 0, len(accounts))
+		for _, account := range accounts {
+			snapshots, err := h.store.QueryAntigravityAccountRange(account.Source, start, now, -1)
+			if err != nil {
+				h.logger.Error("failed to query Antigravity account history", "error", err)
+				continue
 			}
-			response["antigravity"] = antData
+			histories = append(histories, map[string]interface{}{
+				"accountId": account.ID, "accountName": account.Name,
+				"history": antigravityHistorySeries(snapshots),
+			})
+		}
+		if len(accounts) > 0 {
+			response["antigravityAccounts"] = histories
+		} else {
+			snapshots, err := h.store.QueryAntigravityRange(start, now)
+			if err == nil {
+				step := downsampleStep(len(snapshots), maxChartPoints)
+				last := len(snapshots) - 1
+				antData := make([]map[string]interface{}, 0, min(len(snapshots), maxChartPoints))
+				for i, snap := range snapshots {
+					if step > 1 && i != 0 && i != last && i%step != 0 {
+						continue
+					}
+					entry := map[string]interface{}{
+						"capturedAt": snap.CapturedAt.Format(time.RFC3339),
+					}
+					for _, model := range snap.Models {
+						entry[model.ModelID] = 100 - model.RemainingPercent
+					}
+					antData = append(antData, entry)
+				}
+				response["antigravity"] = antData
+			}
 		}
 	}
 
@@ -8897,14 +8919,10 @@ func (h *Handler) historyAntigravity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(snapshots) == 0 {
-		respondJSON(w, http.StatusOK, map[string]interface{}{
-			"labels":   []string{},
-			"datasets": []interface{}{},
-		})
-		return
-	}
+	respondJSON(w, http.StatusOK, antigravityHistorySeries(snapshots))
+}
 
+func antigravityHistorySeries(snapshots []*api.AntigravitySnapshot) map[string]interface{} {
 	step := downsampleStep(len(snapshots), maxChartPoints)
 	selected := make([]*api.AntigravitySnapshot, 0, maxChartPoints+1)
 	for i, snapshot := range snapshots {
@@ -8956,10 +8974,10 @@ func (h *Handler) historyAntigravity(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	respondJSON(w, http.StatusOK, map[string]interface{}{
+	return map[string]interface{}{
 		"labels":   labels,
 		"datasets": datasets,
-	})
+	}
 }
 
 func codexRemainingStatus(remaining float64) string {

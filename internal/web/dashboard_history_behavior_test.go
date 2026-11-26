@@ -558,6 +558,7 @@ func TestSparseUsageCoverageStaysReadable(t *testing.T) {
 	template := dashboardTemplateSource(t)
 	styles := dashboardStyleSource(t)
 	lineStyle := dashboardJavaScriptBetween(t, source, "function graphLineStyle(", "function applyGraphModeToDatasets(")
+	processCapped := dashboardJavaScriptBetween(t, source, "function processCappedDataWithGaps(", "function buildPlatformBucketSeries(")
 	usageDataset := dashboardJavaScriptBetween(t, source, "function usageLineDataset(", "function buildFlatUsageDatasets(")
 
 	script := fmt.Sprintf(`
@@ -573,6 +574,7 @@ function processDataWithGaps(rawData) {
 }
 function getSegmentStyle() { return {}; }
 %s
+%s
 const dense = usageLineDataset('Weekly', 'weekly', Array.from({ length: 101 }, (_, index) => ({ x: index, y: index })), '#14B8A6', '7d');
 if (dense.fill !== false) {
   throw new Error('disconnected usage coverage must not render heavy filled islands');
@@ -584,7 +586,7 @@ const short = usageLineDataset('Weekly', 'weekly', [{ x: 1, y: 1 }, { x: 2, y: 2
 if (short.fill !== true || short.pointRadius.join(',') !== '2,2') {
   throw new Error('short continuous usage history must keep cost-style fill and points');
 }
-`, lineStyle, usageDataset)
+`, lineStyle, processCapped, usageDataset)
 
 	runDashboardNodeTest(t, script)
 	if !strings.Contains(template, `id="usage-chart-coverage-note"`) {
