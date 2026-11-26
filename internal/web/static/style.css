@@ -1679,6 +1679,9 @@ body.all-density-comfortable .provider-kpi-card {
   border-radius: var(--radius-sm);
   background: var(--surface-container);
 }
+.card-freshness[hidden] {
+  display: none;
+}
 .card-freshness.stale {
   color: var(--status-warning);
   background: var(--status-warning-bg);
