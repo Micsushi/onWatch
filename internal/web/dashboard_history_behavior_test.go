@@ -77,6 +77,24 @@ const costs=buildAPIIntegrationsChartDatasets({Tool:rows},'custom','totalCostUsd
 assert.deepEqual(costs.data.map(p=>p.y),[1,3],'future lifetime totals leaked into historical window');
 const averaged=aggregateDatasetForBuckets({_barStrategy:'average',data:[{x:new Date('2026-09-01T00:03:00Z'),y:100,weight:1},{x:new Date('2026-09-01T00:03:01Z'),y:1000,weight:9}]},'custom','bucket');
 assert.equal(averaged.filter(p=>p.y>0)[0].y,910,'averages must be weighted by requests');
+State.historyWindowStart='2026-09-01T00:01:00Z';
+const observed=[
+  {capturedAt:'2026-09-01T00:00:00Z',lastCapturedAt:'2026-09-01T00:04:00Z',bucketSeconds:300,totalTokens:100,requestCount:1},
+  {capturedAt:'2026-09-01T00:05:00Z',lastCapturedAt:'2026-09-01T00:08:00Z',bucketSeconds:300,totalCostUsd:0,totalTokens:900,requestCount:9},
+  {capturedAt:'2026-09-01T00:15:00Z',lastCapturedAt:'2026-09-01T00:16:00Z',bucketSeconds:300,totalCostUsd:2,totalTokens:50,requestCount:1},
+];
+const dataFor=metric=>buildAPIIntegrationsChartDatasets({Tool:observed},'custom',metric)[0];
+const periodsFor=metric=>aggregateDatasetForBuckets(dataFor(metric),'custom','bucket');
+const costPeriods=periodsFor('totalCostUsd');
+assert.deepEqual(dataFor('totalCostUsd').data.map(p=>p.y),[null,0,2],'zero cost requires a priced record');
+assert.deepEqual(costPeriods.filter(p=>p.y!=null).map(p=>p.y),[0,2]);
+assert.equal(costPeriods[0].y,null,'unpriced periods must remain blank');
+assert.ok(costPeriods.every(p=>p.periodStart.getTime()>=Date.parse(State.historyWindowStart)));
+assert.equal(periodsFor('accumulatedTokens').reduce((total,p)=>total+(p.y??0),0),1050);
+assert.equal(periodsFor('requestCount').reduce((total,p)=>total+(p.y??0),0),11);
+assert.equal(dataFor('requestCount').data.at(-1).y,11);
+assert.equal(dataFor('tokenPerCall').data.at(-1).y,1050/11);
+
 `, buckets, cumulative, aggregate, build))
 }
 
