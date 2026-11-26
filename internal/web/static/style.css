@@ -3109,8 +3109,8 @@ body.all-density-comfortable .provider-kpi-card {
   }
   .session-detail-grid { grid-template-columns: repeat(2, 1fr); }
   .cycles-filters-inline { gap: 6px; }
-  .cycles-filters-inline .filter-group { width: 100%; }
-  .cycles-filters-inline .filter-pills { flex: 1; }
+  .cycles-filters-inline .filter-group { width: 100%; min-width: 0; flex-wrap: wrap; }
+  .cycles-filters-inline .filter-pills { flex: 1; min-width: 0; flex-wrap: wrap; }
   .filter-pill { flex: 1; text-align: center; padding: 5px 6px; font-size: 11px; }
   .insights-stats { grid-template-columns: repeat(2, 1fr); }
   .insights-cards { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }

@@ -6415,7 +6415,7 @@ function updateChartTheme() {
 function applyProviderHistoryPayload(provider, range, data, apiIntegrationsHistoryData = null, historyWindow = null) {
   if (provider === 'api-integrations') {
     State.apiIntegrationsHistory = data;
-    State.apiIntegrationsHistoryWindow = historyWindow;
+    State.apiIntegrationsHistoryWindow = historyWindow ? { ...historyWindow, range } : null;
     renderAPIIntegrationsChart(range);
     renderAPIIntegrationsInsights();
     return;
@@ -8967,13 +8967,14 @@ const apiIntegrationsMetricTitle = {
 };
 
 function renderAPIIntegrationsChart(range = State.currentRange || DEFAULT_CHART_RANGE) {
+  const historyWindow = State.apiIntegrationsHistoryWindow;
+  if (historyWindow && historyWindow.range !== range) return;
   if (!State.chart) initChart();
   if (!State.chart) return;
 
   const metric = normalizeAPIIntegrationsMetric(State.apiIntegrationsSelectedMetric);
   State.apiIntegrationsSelectedMetric = metric;
   const datasets = buildAPIIntegrationsChartDatasets(State.apiIntegrationsHistory || {}, range, metric);
-  const historyWindow = State.apiIntegrationsHistoryWindow;
   const min = Date.parse(historyWindow?.windowStart || '');
   const max = Date.parse(historyWindow?.windowEnd || '');
   setMainChartDatasets(datasets, range, {
