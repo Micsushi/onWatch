@@ -2363,6 +2363,25 @@ func (h *Handler) currentBoth(w http.ResponseWriter, r *http.Request) {
 	}
 	if providers["antigravity"] && providerTelemetryEnabled(visibility, "antigravity") {
 		response["antigravity"] = h.buildAntigravityCurrent()
+		accounts := h.dashboardAccounts("antigravity", nil)
+		if len(accounts) > 1 {
+			usages := make([]map[string]interface{}, 0, len(accounts))
+			for _, account := range accounts {
+				latest, err := h.latestAntigravityDashboardAccount(account)
+				if err != nil {
+					h.logger.Error("failed to query Antigravity account", "error", err)
+					continue
+				}
+				usage := h.antigravityCurrentSnapshot(latest, false)
+				usage["accountId"] = account.ID
+				usage["accountName"] = account.Name
+				if account.Email != "" {
+					usage["accountName"] = account.Email
+				}
+				usages = append(usages, usage)
+			}
+			response["antigravityAccounts"] = usages
+		}
 	}
 	if providers["minimax"] && providerTelemetryEnabled(visibility, "minimax") {
 		minimaxAccounts := h.minimaxUsageAccounts()

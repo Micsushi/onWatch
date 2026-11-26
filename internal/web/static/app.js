@@ -193,6 +193,7 @@ const State = {
   codexPlanType: '',
   codexQuotaNames: [],
   allProvidersCurrent: null,
+  allProviderAccountSelections: {},
   allProvidersCurrentLoaded: false,
   allProvidersInsights: null,
   allProvidersHistory: null,
@@ -1050,6 +1051,7 @@ function initDashboardAccountPicker() {
   const description = applied.map(input => input.dataset.label).join(', ');
   summary.textContent = params.get('account') === 'provider' ? 'Accounts'
     : applied.length === 1 ? applied[0].dataset.label : applied.length + ' accounts';
+  summary.title = description;
   summary.setAttribute('aria-label', 'Choose accounts' + (description && params.get('account') !== 'provider' ? '. Showing ' + description : ''));
   const apply = document.getElementById('dashboard-account-apply');
   form.addEventListener('change', () => { apply.disabled = !options.some(input => input.checked); });
@@ -1216,117 +1218,25 @@ function saveMiniMaxAccount(account) {
 
 async function loadMiniMaxAccounts() {
   try {
-    const res = await authFetch(`${API_BASE}/api/minimax/accounts`);
+    const res = await authFetch(API_BASE + '/api/minimax/accounts');
     if (!res.ok) return;
     const data = await res.json();
-    if (data.accounts && data.accounts.length > 0) {
-      const activeAccounts = data.accounts.filter(a => !a.deletedAt);
-      State.minimaxAccounts = activeAccounts;
-      populateMiniMaxAccountTabs();
-      updateMiniMaxAccountTabsVisibility();
-    }
-  } catch (e) {
-    // silent
-  }
-}
+    const accounts = (data.accounts || []).filter(account => !account.deletedAt);
+    State.minimaxAccounts = accounts;
+    if (!accounts.length) return;
+    if (!accounts.some(account => account.id === State.minimaxAccount)) saveMiniMaxAccount(accounts[0].id);
 
-function populateMiniMaxAccountTabs() {
-  const dropdown = document.getElementById('minimax-profile-dropdown');
-  const menu = document.getElementById('minimax-profile-menu');
-  if (!dropdown || !menu) return;
-
-  if (!State.minimaxAccounts || State.minimaxAccounts.length <= 1) {
-    dropdown.style.display = 'none';
-    return;
-  }
-
-  menu.innerHTML = '';
-
-  for (const account of State.minimaxAccounts) {
-    const li = document.createElement('li');
-    li.className = 'codex-profile-item' + (account.id === State.minimaxAccount ? ' active' : '');
-    li.dataset.accountId = account.id;
-    li.textContent = account.name;
-    li.setAttribute('role', 'option');
-    li.setAttribute('aria-selected', account.id === State.minimaxAccount ? 'true' : 'false');
-    li.addEventListener('click', () => {
-      switchMiniMaxAccount(account.id);
-      closeMiniMaxAccountDropdown();
+    const select = document.getElementById('minimax-profile-select');
+    if (!select || accounts.length < 2) return;
+    select.replaceChildren(...accounts.map(account => new Option(account.name, account.id)));
+    select.value = State.minimaxAccount;
+    select.hidden = false;
+    select.addEventListener('change', () => {
+      if (State.chart) setUsageChartRefreshMessage('Showing the previous account while history loads.');
+      saveMiniMaxAccount(Number(select.value));
+      refreshAll();
     });
-    menu.appendChild(li);
-  }
-
-  if (!State.minimaxAccounts.find(a => a.id === State.minimaxAccount)) {
-    State.minimaxAccount = State.minimaxAccounts[0].id;
-    saveMiniMaxAccount(State.minimaxAccount);
-    updateMiniMaxAccountTabsActive();
-  }
-
-  updateMiniMaxAccountTabsActive();
-}
-
-function switchMiniMaxAccount(accountId) {
-  if (State.minimaxAccount === accountId) return;
-  if (State.chart) setUsageChartRefreshMessage('Showing the previous account while history loads.');
-  State.minimaxAccount = accountId;
-  saveMiniMaxAccount(accountId);
-  updateMiniMaxAccountTabsActive();
-  refreshAll();
-}
-
-function updateMiniMaxAccountTabsActive() {
-  const label = document.getElementById('minimax-profile-label');
-  const menu = document.getElementById('minimax-profile-menu');
-  if (!menu) return;
-
-  const active = State.minimaxAccounts && State.minimaxAccounts.find(a => a.id === State.minimaxAccount);
-  if (label && active) {
-    label.textContent = active.name;
-  }
-
-  menu.querySelectorAll('.codex-profile-item').forEach(item => {
-    const isActive = parseInt(item.dataset.accountId, 10) === State.minimaxAccount;
-    item.classList.toggle('active', isActive);
-    item.setAttribute('aria-selected', isActive ? 'true' : 'false');
-  });
-}
-
-function closeMiniMaxAccountDropdown() {
-  const trigger = document.getElementById('minimax-profile-trigger');
-  const menu = document.getElementById('minimax-profile-menu');
-  if (trigger) trigger.setAttribute('aria-expanded', 'false');
-  if (menu) menu.classList.remove('open');
-}
-
-function updateMiniMaxAccountTabsVisibility() {
-  const dropdown = document.getElementById('minimax-profile-dropdown');
-  if (!dropdown) return;
-
-  const provider = getCurrentProvider();
-  const show = provider === 'minimax' && State.minimaxAccounts && State.minimaxAccounts.length > 1;
-  dropdown.style.display = show ? '' : 'none';
-}
-
-function initMiniMaxAccountTabs() {
-  const trigger = document.getElementById('minimax-profile-trigger');
-  const menu = document.getElementById('minimax-profile-menu');
-  if (!trigger || !menu) return;
-
-  trigger.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const isOpen = menu.classList.toggle('open');
-    trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-  });
-
-  document.addEventListener('click', (e) => {
-    if (!e.target.closest('#minimax-profile-dropdown')) {
-      closeMiniMaxAccountDropdown();
-    }
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeMiniMaxAccountDropdown();
-  });
+  } catch (_) { /* The dashboard can still use its default account. */ }
 }
 
 function minimaxAccountParam() {
@@ -6859,6 +6769,7 @@ const bothProviderNames = {
   minimax: 'MiniMax',
   gemini: 'Gemini',
   cursor: 'Cursor',
+  openrouter: 'OpenRouter',
   'api-integrations': 'Cost',
 };
 
@@ -7145,6 +7056,8 @@ function buildAllProviderEntries() {
         const historyPayload = historyAccounts.find(acc => String(acc.accountId || '') === String(accountID));
         entries.push({
           provider: 'codex',
+          accountID,
+          accountName,
           cardKey,
           title: `Codex - Account: ${accountName}`,
           badge: account.subscriptionPlan?.name || toTitleCase(account.planType || ''),
@@ -7155,6 +7068,22 @@ function buildAllProviderEntries() {
           historyRows: Array.isArray(historyPayload?.history)
             ? historyPayload.history
             : (Array.isArray(history.codex) ? history.codex : []),
+        });
+      });
+      return;
+    }
+
+    if (provider === 'antigravity' && current.antigravityAccounts?.length > 1) {
+      if (!isProviderTelemetryEnabled(provider)) return;
+      current.antigravityAccounts.forEach(account => {
+        entries.push({
+          provider,
+          accountID: account.accountId,
+          accountName: account.accountName,
+          cardKey: sanitizeProviderCardKey('antigravity-' + account.accountId),
+          title: 'Antigravity · ' + account.accountName,
+          badge: account.planName || '',
+          quotas: normalizeBothQuotas(provider, account),
         });
       });
       return;
@@ -7196,6 +7125,8 @@ function buildAllProviderEntries() {
         const historyPayload = historyAccounts.find(acc => String(acc.accountId || '') === String(accountID));
         entries.push({
           provider: 'minimax',
+          accountID,
+          accountName,
           cardKey,
           title: `MiniMax - ${accountName}`,
           badge: '',
@@ -9106,6 +9037,83 @@ function antigravityQuotaCardsMatch(container, quotas) {
   return quotas.every(quota => renderedKeys.has(antigravityQuotaKey(quota)));
 }
 
+function initAllProviderAccountPicker(container, provider, entries, previousPicker) {
+  const ids = entries.map(entry => String(entry.accountID));
+  const storageKey = 'onwatch-all-dashboard-accounts:' + provider;
+  let saved = State.allProviderAccountSelections[provider];
+  if (!saved) {
+    try {
+      const stored = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      if (Array.isArray(stored)) saved = stored;
+    } catch (_) { /* The page works without stored preferences. */ }
+  }
+
+  const signature = JSON.stringify(entries.map(entry => [entry.accountID, entry.accountName]));
+  const picker = previousPicker?.dataset.accounts === signature ? previousPicker : document.createElement('details');
+  const name = bothProviderNames[provider];
+  const selected = (saved || []).filter(id => ids.includes(id));
+  const applied = selected.length ? selected : ids;
+  const isNew = picker !== previousPicker;
+  if (isNew) {
+    picker.className = 'dashboard-account-picker all-provider-account-picker';
+    picker.dataset.accountProvider = provider;
+    picker.dataset.accounts = signature;
+    picker.innerHTML = '<summary>Accounts</summary><form class="dashboard-account-menu"><fieldset></fieldset><button class="btn" type="submit">Show selected</button></form>';
+    const fieldset = picker.querySelector('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = 'Show ' + name + ' accounts';
+    fieldset.append(legend);
+    entries.forEach((entry, index) => {
+      const label = document.createElement('label');
+      label.className = 'dashboard-account-option';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.value = ids[index];
+      checkbox.checked = applied.includes(ids[index]);
+      label.append(checkbox, entry.accountName);
+      fieldset.append(label);
+    });
+  }
+
+  const summary = picker.querySelector('summary');
+  const form = picker.querySelector('form');
+  const options = [...form.querySelectorAll('input')];
+  const submit = form.querySelector('button');
+  const applySelection = (selection) => {
+    State.allProviderAccountSelections[provider] = selection;
+    let firstVisible;
+    entries.forEach(entry => {
+      const card = container.querySelector('.provider-card[data-card-key="' + entry.cardKey + '"]');
+      if (!card) return;
+      card.hidden = !selection.includes(String(entry.accountID));
+      if (!card.hidden && !firstVisible) firstVisible = card;
+    });
+    firstVisible?.querySelector('.provider-card-header').after(picker);
+    const labels = entries.filter(entry => selection.includes(String(entry.accountID))).map(entry => entry.accountName);
+    summary.textContent = labels.length === 1 ? labels[0] : labels.length + ' accounts';
+    summary.title = labels.join(', ');
+    summary.setAttribute('aria-label', 'Choose ' + name + ' accounts. Showing ' + labels.join(', '));
+  };
+  applySelection(applied);
+  form.onchange = () => { submit.disabled = !options.some(option => option.checked); };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const selection = options.filter(option => option.checked).map(option => option.value);
+    if (!selection.length) return;
+    try { localStorage.setItem(storageKey, JSON.stringify(selection)); } catch (_) { /* optional */ }
+    picker.open = false;
+    applySelection(selection);
+    summary.focus();
+    container.dispatchEvent(new Event('dashboard-accounts-changed'));
+  };
+  picker.onkeydown = event => {
+    if (event.key === 'Escape') {
+      picker.open = false;
+      summary.focus();
+    }
+  };
+}
+
 function renderAllProvidersView() {
   const container = document.getElementById('all-providers-container');
   if (!container) return;
@@ -9123,11 +9131,12 @@ function renderAllProvidersView() {
 
   // Try in-place update: if every expected card already exists in the DOM,
   // just update the KPI values without rebuilding any HTML.
-  const canUpdateInPlace = entries.length > 0 && entries.every(entry => {
+  const canUpdateInPlace = container.querySelectorAll('.provider-card').length === entries.length && entries.every(entry => {
     if (entry.summaryOnly) return false; // API integrations card: always rebuild
     const card = container.querySelector(`.provider-card[data-card-key="${entry.cardKey}"]`);
     if (!card) return false;
     // A poll error appearing or clearing changes the card structure.
+    if (card.querySelector('.provider-card-title > span')?.textContent !== entry.title) return false;
     const hasBanner = card.querySelector('.poll-error-banner') !== null;
     const hasSubscription = ['anthropic', 'codex', 'antigravity'].includes(entry.provider);
     return hasBanner === Boolean(entry.pollError && entry.pollError.message)
@@ -9152,6 +9161,10 @@ function renderAllProvidersView() {
   const collapsedState = loadProviderCardCollapseState();
   const antigravityDetails = container.querySelector('.antigravity-quota-details');
   const summaryHadFocus = antigravityDetails?.firstElementChild === document.activeElement;
+
+  const previousPickers = new Map([...container.querySelectorAll('[data-account-provider]')]
+    .map(picker => [picker.dataset.accountProvider, picker]));
+  const accountFocus = document.activeElement?.closest('.all-provider-account-picker') ? document.activeElement : null;
 
   container.innerHTML = entries.map((entry) => {
     const collapsed = Boolean(collapsedState[entry.cardKey]);
@@ -9184,6 +9197,12 @@ function renderAllProvidersView() {
       </div>
     </section>`;
   }).join('');
+  for (const provider of ['codex', 'antigravity', 'minimax']) {
+    const accounts = entries.filter(entry => entry.provider === provider && entry.accountID != null);
+    if (accounts.length > 1) initAllProviderAccountPicker(container, provider, accounts, previousPickers.get(provider));
+    else delete State.allProviderAccountSelections[provider];
+  }
+  if (accountFocus?.isConnected) accountFocus.focus();
   if (summaryHadFocus) container.querySelector('.antigravity-quota-details > summary')?.focus();
 
   container.querySelectorAll('.provider-card-collapse-btn').forEach((btn) => {
@@ -11575,7 +11594,14 @@ function setupTableControls() {
 function setupProviderSelector() {
   const tabs = document.getElementById('provider-tabs');
   if (!tabs) return;
-  if (getCurrentProvider() === 'subscription-value') tabs.scrollLeft = tabs.scrollWidth;
+  // Reveal the current tab only when it falls outside the horizontal viewport.
+  const active = tabs.querySelector('.active');
+  if (active) {
+    const bounds = tabs.getBoundingClientRect();
+    const activeBounds = active.getBoundingClientRect();
+    if (activeBounds.right > bounds.right) tabs.scrollLeft += activeBounds.right - bounds.right;
+    else if (activeBounds.left < bounds.left) tabs.scrollLeft -= bounds.left - activeBounds.left;
+  }
   tabs.querySelectorAll('.provider-tab').forEach(tab => {
     tab.addEventListener('click', () => {
       const provider = tab.dataset.provider;
@@ -14462,12 +14488,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (initDashboardAccountPicker()) return;
 
   loadMiniMaxAccount();
-  if (getCurrentProvider() === 'minimax') {
-    await loadMiniMaxAccounts();
-  } else {
-    updateMiniMaxAccountTabsVisibility();
-  }
-  initMiniMaxAccountTabs();
+  if (getCurrentProvider() === 'minimax') await loadMiniMaxAccounts();
   loadAPIIntegrationsPreferences();
   loadPlatformCostHistoryCache();
 

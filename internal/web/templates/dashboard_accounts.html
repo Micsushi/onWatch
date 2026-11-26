@@ -34,6 +34,7 @@
 <section id="dashboard-account-overview" class="dashboard-account-overview" aria-labelledby="dashboard-account-title">
     <header class="history-chart-heading">
         <h1 id="dashboard-account-title">{{if eq .CurrentProvider "codex"}}Codex{{else}}Antigravity{{end}} accounts</h1>
+        {{template "dashboard-account-picker" .}}
         <label class="dashboard-account-range" for="dashboard-account-range">Quota history
             <select id="dashboard-account-range">
                 <option value="6h">Last 6 hours</option>
