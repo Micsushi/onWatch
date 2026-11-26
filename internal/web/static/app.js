@@ -3486,7 +3486,7 @@ function renderOpenRouterCard(credits, containerId) {
   const limitStr = hasLimit ? '$' + credits.limit.toFixed(4) : 'Unlimited';
   const remainStr = credits.remaining != null ? '$' + credits.remaining.toFixed(4) : '--';
 
-  container.innerHTML = `<article class="quota-card openrouter-card" data-quota="credits" data-provider="openrouter" style="animation-delay: 0ms">
+  container.innerHTML = `<article id="card-openrouter-credits" class="quota-card openrouter-card" data-quota="credits" data-provider="openrouter" style="animation-delay: 0ms">
     <header class="card-header">
       <div class="quota-title-block">
         <h2 class="quota-title">
@@ -3506,6 +3506,7 @@ function renderOpenRouterCard(credits, containerId) {
         <div class="progress-fill" id="progress-openrouter-credits" style="width: ${usagePct}%" data-status="${status}"></div>
       </div>
     </div>
+    <div id="freshness-openrouter-credits" class="card-freshness"></div>
     <footer class="card-footer">
       <span class="status-badge" id="status-openrouter-credits" data-status="${status}">
         <svg class="status-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="${statusCfg.icon}"/></svg>
@@ -3514,9 +3515,17 @@ function renderOpenRouterCard(credits, containerId) {
       <span class="reset-time" id="reset-openrouter-credits">${hasLimit ? 'Remaining: ' + remainStr : ''}</span>
     </footer>
   </article>`;
+  updateOpenRouterFreshness(credits);
+}
+
+function updateOpenRouterFreshness(credits) {
+  const freshness = document.getElementById('freshness-openrouter-credits');
+  if (freshness) freshness.hidden = credits.ageSeconds == null;
+  updateQuotaFreshness('card-openrouter-credits', 'freshness-openrouter-credits', credits);
 }
 
 function updateOpenRouterCard(credits) {
+  updateOpenRouterFreshness(credits);
   const key = 'openrouter-credits';
   const prev = State.currentQuotas[key];
   State.currentQuotas[key] = {

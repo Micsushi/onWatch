@@ -2909,15 +2909,10 @@ func (h *Handler) historyBoth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if providers["antigravity"] && providerTelemetryEnabled(visibility, "antigravity") && h.store != nil {
-		snapshots, err := h.store.QueryAntigravityRange(start, now)
+		snapshots, err := h.store.QueryAntigravityRangeSampled(start, now, maxChartPoints)
 		if err == nil {
-			step := downsampleStep(len(snapshots), maxChartPoints)
-			last := len(snapshots) - 1
 			antData := make([]map[string]interface{}, 0, min(len(snapshots), maxChartPoints))
-			for i, snap := range snapshots {
-				if step > 1 && i != 0 && i != last && i%step != 0 {
-					continue
-				}
+			for _, snap := range snapshots {
 				entry := map[string]interface{}{
 					"capturedAt": snap.CapturedAt.Format(time.RFC3339),
 				}
@@ -3195,12 +3190,15 @@ func (h *Handler) buildOpenRouterCurrent() map[string]interface{} {
 		}
 
 		if latest != nil {
+			age := now.Sub(latest.CapturedAt)
 			response["capturedAt"] = latest.CapturedAt.Format(time.RFC3339)
 			credits := map[string]interface{}{
 				"name":        "Credits",
 				"description": "OpenRouter API credits usage",
 				"usage":       latest.Usage,
 				"usageDaily":  latest.UsageDaily,
+				"ageSeconds":  int64(age.Seconds()),
+				"isStale":     age > 30*time.Minute,
 				"limit":       nil,
 				"remaining":   nil,
 				"percent":     0.0,
@@ -8887,9 +8885,9 @@ func (h *Handler) historyAntigravity(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusNotFound, "Account unavailable")
 			return
 		}
-		snapshots, err = h.store.QueryAntigravityAccountRange(account.Source, window.Start, window.End, -1)
+		snapshots, err = h.store.QueryAntigravityAccountRangeSampled(account.Source, window.Start, window.End, maxChartPoints)
 	} else {
-		snapshots, err = h.store.QueryAntigravityRange(window.Start, window.End)
+		snapshots, err = h.store.QueryAntigravityRangeSampled(window.Start, window.End, maxChartPoints)
 	}
 	if err != nil {
 		h.logger.Error("failed to query antigravity history", "error", err)
@@ -8905,14 +8903,7 @@ func (h *Handler) historyAntigravity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	step := downsampleStep(len(snapshots), maxChartPoints)
-	selected := make([]*api.AntigravitySnapshot, 0, maxChartPoints+1)
-	for i, snapshot := range snapshots {
-		if i%step == 0 || i == len(snapshots)-1 {
-			selected = append(selected, snapshot)
-		}
-	}
-	labels := make([]string, len(selected))
+	labels := make([]string, len(snapshots))
 	type historySeries struct {
 		key, label, window, color string
 		values                    []*float64
@@ -8921,11 +8912,11 @@ func (h *Handler) historyAntigravity(w http.ResponseWriter, r *http.Request) {
 	add := func(index int, group, label, window string, usage float64) {
 		key := group + ":" + window
 		if series[key] == nil {
-			series[key] = &historySeries{key: key, label: label + " · " + api.AntigravityQuotaWindowLabel(window), window: window, color: api.AntigravityQuotaGroupColor(group), values: make([]*float64, len(selected))}
+			series[key] = &historySeries{key: key, label: label + " · " + api.AntigravityQuotaWindowLabel(window), window: window, color: api.AntigravityQuotaGroupColor(group), values: make([]*float64, len(snapshots))}
 		}
 		series[key].values[index] = &usage
 	}
-	for i, snapshot := range selected {
+	for i, snapshot := range snapshots {
 		labels[i] = snapshot.CapturedAt.Format(time.RFC3339Nano)
 		if len(snapshot.SummaryGroups) > 0 {
 			for _, group := range snapshot.SummaryGroups {
