@@ -212,6 +212,7 @@ const State = {
   overviewRequestSeq: 0,
   apiIntegrationsCurrent: null,
   apiIntegrationsHistory: null,
+  apiIntegrationsHistoryWindow: null,
   platformCostBucketHistory: null,
   apiIntegrationsHealth: null,
   apiIntegrationsCurrentCacheTs: 0,
@@ -5202,12 +5203,20 @@ function renderAPIIntegrationsInsights() {
   let secondHalfTokens = 0;
   let busiestRecentIntegration = null;
   let busiestRecentTokens = -1;
+  const historyWindow = State.apiIntegrationsHistoryWindow;
+  const selectedEnd = Date.parse(historyWindow?.windowEnd || '');
+  const selectedStart = selectedChartRange() === 'all'
+    ? Object.values(history).reduce((first, rows) => rows.reduce((time, row) => {
+      const captured = Date.parse(row.firstCapturedAt || row.capturedAt);
+      return Number.isFinite(captured) ? Math.min(time, captured) : time;
+    }, first), Infinity)
+    : Date.parse(historyWindow?.windowStart || '');
+  const midpoint = selectedStart + (selectedEnd - selectedStart) / 2;
   Object.entries(history).forEach(([integrationName, rows]) => {
     const typedRows = Array.isArray(rows) ? rows : [];
     if (typedRows.length === 0) return;
-    const halfIndex = Math.ceil(typedRows.length / 2);
     let integrationRecentTokens = 0;
-    typedRows.forEach((row, index) => {
+    typedRows.forEach((row) => {
       const value = Number(row.totalTokens || 0);
       const inputValue = Number(row.inputTokens || row.promptTokens || 0);
       const outputValue = Number(row.outputTokens || row.completionTokens || 0);
@@ -5217,7 +5226,7 @@ function renderAPIIntegrationsInsights() {
       recentOutputTokens += outputValue;
       recentRequestCount += requestValue;
       integrationRecentTokens += value;
-      if (index < halfIndex) {
+      if (Date.parse(row.lastCapturedAt || row.capturedAt) < midpoint) {
         firstHalfTokens += value;
       } else {
         secondHalfTokens += value;
@@ -5234,7 +5243,8 @@ function renderAPIIntegrationsInsights() {
   ));
   const avgTokensPerCall = totals.requestCount > 0 ? totals.totalTokens / totals.requestCount : 0;
   const trendDelta = secondHalfTokens - firstHalfTokens;
-  const trendPct = firstHalfTokens > 0 ? (trendDelta / firstHalfTokens) * 100 : 0;
+  const trendPct = firstHalfTokens > 0 ? (trendDelta / firstHalfTokens) * 100 : null;
+  const trendValue = trendPct == null ? (trendDelta > 0 ? 'New usage' : '--') : `${trendDelta >= 0 ? '+' : '-'}${Math.abs(trendPct).toFixed(1)}%`;
   const recentAvgTokensPerCall = recentRequestCount > 0 ? recentWindowTokens / recentRequestCount : 0;
 
   allTimeEl.innerHTML = [
@@ -5262,7 +5272,7 @@ function renderAPIIntegrationsInsights() {
     { label: 'Input Tokens in Range', value: formatNumber(recentInputTokens), sublabel: 'Prompt-side tokens in the selected range' },
     { label: 'Output Tokens in Range', value: formatNumber(recentOutputTokens), sublabel: 'Completion-side tokens in the selected range' },
     { label: 'API Calls in Range', value: formatNumber(recentRequestCount), sublabel: 'Recorded requests in the selected chart range' },
-    { label: 'Usage Change vs Earlier Half', value: `${trendDelta >= 0 ? '+' : '-'}${Math.abs(trendPct).toFixed(1)}%`, sublabel: `Compared with the earlier half of the visible window (${trendDelta >= 0 ? 'up' : 'down'} ${formatNumber(Math.abs(trendDelta))} tokens)` },
+    { label: 'Usage Change vs Earlier Half', value: trendValue, sublabel: `Compared with the earlier half of the visible window (${trendDelta >= 0 ? 'up' : 'down'} ${formatNumber(Math.abs(trendDelta))} tokens)` },
     { label: 'Average Tokens per Request in Range', value: recentAvgTokensPerCall > 0 ? formatNumber(recentAvgTokensPerCall.toFixed(1)) : '0.0', sublabel: 'Average request size inside the visible window' },
     { label: 'Busiest Integration in Range', value: busiestRecentIntegration ? escapeHTML(busiestRecentIntegration) : '--', sublabel: busiestRecentTokens > 0 ? `${formatNumber(busiestRecentTokens)} tokens in the selected range` : 'Waiting for more recent activity' },
   ].map((stat) => `
@@ -5852,21 +5862,27 @@ function aggregateDatasetForBuckets(
 ) {
   const strategy = dataset._barStrategy || 'delta';
   const preserveMissingCoverage = dataset._barStrategy == null;
-  const points = (dataset.data || [])
+  const points = (dataset._periodData || dataset.data || [])
     .filter(point => point && point.x != null && point.y != null && Number.isFinite(Number(point.y)))
     .map(point => ({ x: point.x instanceof Date ? point.x : new Date(point.x), y: Number(point.y), weight: point.weight ?? 1 }))
     .filter(point => !Number.isNaN(point.x.getTime()))
     .sort((a, b) => a.x.getTime() - b.x.getTime());
-  const intervalMs = graphBucketIntervalMs(range, mode, points, windowStart, windowEnd);
+  const preferredInterval = graphBucketIntervalMs(range, mode, points, windowStart, windowEnd);
+  const serverInterval = dataset._serverBucketMs || 0;
+  const intervalMs = serverInterval > 0
+    ? Math.ceil(preferredInterval / serverInterval) * serverInterval
+    : preferredInterval;
+  const selectedStart = range !== 'all' && serverInterval > 0 ? Date.parse(windowStart) : NaN;
   const continuityWindowMs = Math.max(intervalMs, getPollIntervalMs() * 2.5);
-  const buckets = new Map(graphBucketRange(range, points, mode, windowStart, windowEnd)
+  const buckets = new Map(graphBucketRange(range, points, mode, windowStart, windowEnd, intervalMs)
     .map(bucket => [bucket._bucketKey || bucket.periodStart.toISOString(), bucket]));
   let previous = strategy === 'delta' && Number.isFinite(Number(dataset._deltaBaseline))
     ? Number(dataset._deltaBaseline)
     : null;
   let previousTime = null;
   points.forEach((point) => {
-    const bucketStart = graphBucketStart(point.x, range, mode, intervalMs);
+    const x = Number.isFinite(selectedStart) ? new Date(Math.max(point.x.getTime(), selectedStart)) : point.x;
+    const bucketStart = graphBucketStart(x, range, mode, intervalMs);
     if (!bucketStart) return;
     let value = point.y;
     let valueIsKnown = true;
@@ -5898,7 +5914,7 @@ function aggregateDatasetForBuckets(
     .sort((a, b) => a.x.getTime() - b.x.getTime())
     .map((bucket) => {
       let value = bucket.y;
-      if (preserveMissingCoverage && Number(bucket.knownCount || 0) === 0) {
+      if ((preserveMissingCoverage || dataset._periodData) && Number(bucket.knownCount || 0) === 0) {
         value = null;
       } else if (strategy === 'average' && bucket.count > 0) {
         value = bucket.y / bucket.count;
@@ -6315,7 +6331,7 @@ function setMainChartDatasets(datasets, range, options = {}) {
     State.chartYMax = nextYMax;
     State.chart.options.scales.y.max = State.chartYMax;
     State.chart.options.scales.y.title.text = renderState.metric
-      ? apiIntegrationsMetricTitle[renderState.metric]
+      ? apiIntegrationsMetricTitle[renderState.metric][isPeriodGraphMode(mode) ? 1 : 0]
       : isPeriodGraphMode(mode) ? 'Observed quota increase (pp)' : 'Quota used (%)';
     State.chart.update('none');
   });
@@ -6533,9 +6549,10 @@ function updateChartTheme() {
   }
 }
 
-function applyProviderHistoryPayload(provider, range, data, apiIntegrationsHistoryData = null) {
+function applyProviderHistoryPayload(provider, range, data, apiIntegrationsHistoryData = null, historyWindow = null) {
   if (provider === 'api-integrations') {
     State.apiIntegrationsHistory = data;
+    State.apiIntegrationsHistoryWindow = historyWindow;
     renderAPIIntegrationsChart(range);
     renderAPIIntegrationsInsights();
     return;
@@ -6700,7 +6717,10 @@ function applyUsageGraphJob(job, payload, options = {}) {
   if (!usageGraphJobIsSelected(job)) return;
   if (payload.usesArchivedData) noteArchivedHistorySelection(job.range);
   if (job.provider === 'api-integrations' || job.provider === 'both') {
-    applyProviderHistoryPayload(job.provider, job.range, payload.data, payload.apiIntegrationsHistory || null);
+    applyProviderHistoryPayload(job.provider, job.range, payload.data, payload.apiIntegrationsHistory || null, {
+      windowStart: payload.windowStart || job.windowStart,
+      windowEnd: payload.windowEnd || job.windowEnd,
+    });
   } else {
     if (!State.chart) initChart();
     const windowStart = payload.windowStart || job.windowStart;
@@ -8226,7 +8246,7 @@ function renderPlatformCostChart(provider = getCurrentProvider(), range = State.
       displayFormats: { second: 'HH:mm:ss', minute: 'HH:mm', hour: 'MMM d, HH:mm', day: 'MMM d' },
     }
     : platformCostTimeScale(range);
-  const hasUsageInRange = rows.some(row => Number(row.totalCostUsd || 0) > 0
+  const hasUsageInRange = rows.some(row => row.totalCostUsd != null
     || Number(row.totalTokens || 0) > 0
     || Number(row.requestCount || 0) > 0);
   const emptyCostMessage = rows.length === 0 && hasPlatformCostUsage(rangeTotals)
@@ -8236,11 +8256,12 @@ function renderPlatformCostChart(provider = getCurrentProvider(), range = State.
     : noUsageMessage(range);
   const hasPeriodCostPoints = periodMode
     && pointSeriesHaveUsage(bucketed.cost, bucketed.tokens);
+  const plottedPoints = showTokens
+    ? (periodMode ? bucketed.tokens : cumulative.tokens)
+    : (periodMode ? bucketed.cost : cumulative.cost);
   if (subtitle) {
     subtitle.textContent = hasUsageInRange || hasPeriodCostPoints
-      ? (periodMode
-        ? `${formatNumber(bucketed.tokens.filter(point => point.y != null).length)} recorded periods`
-        : `${formatNumber(cumulative.tokens.filter(point => point.y != null).length)} recorded samples`)
+      ? `${formatNumber(plottedPoints.filter(point => point.y != null).length)} recorded ${periodMode ? 'periods' : 'samples'}`
       : (provider === 'antigravity' ? 'No token records' : emptyCostMessage);
   }
   setPlatformCostChartLoading(false);
@@ -8272,9 +8293,6 @@ function renderPlatformCostChart(provider = getCurrentProvider(), range = State.
   Chart.register(crosshairPlugin);
   const colors = getThemeColors();
   const chartType = 'line';
-  const plottedPoints = showTokens
-    ? (periodMode ? bucketed.tokens : cumulative.tokens)
-    : (rangeTotals?.cost == null ? [] : (periodMode ? bucketed.cost : cumulative.cost));
   renderPlatformCostAccessibleSummary(showTokens ? [] : plottedPoints, showTokens ? plottedPoints : [], range, graphMode);
   if (!plottedPoints.some(point => point.y != null && Number.isFinite(Number(point.y)))) {
     setChartEmptyState('platform-cost-chart', true, showTokens ? noUsageMessage(range)
@@ -8285,7 +8303,10 @@ function renderPlatformCostChart(provider = getCurrentProvider(), range = State.
     const first = plottedPoints.findIndex(point => point.y != null);
     const last = plottedPoints.findLastIndex(point => point.y != null);
     gapNote.hidden = !plottedPoints.some((point, index) => index > first && index < last && point.y == null);
-    if (!gapNote.hidden) gapNote.textContent = 'Dotted lines bridge periods with no recorded values.';
+    if (!gapNote.hidden) {
+      gapNote.textContent = showTokens ? 'Blank periods have no recorded token usage.'
+        : 'Blank periods have no recorded priced cost.';
+    }
   }
   const metricColor = showTokens ? '#38BDF8' : '#14B8A6';
   const formatMetric = showTokens ? formatNumber : formatCurrencyUSD;
@@ -8312,10 +8333,7 @@ function renderPlatformCostChart(provider = getCurrentProvider(), range = State.
       borderColor: metricColor,
       backgroundColor: metricColor,
       ...graphLineStyle(periodMode),
-      spanGaps: true,
-      segment: periodMode ? {
-        borderDash: ({ p0, p1 }) => p0.skip || p1.skip ? [2, 4] : undefined,
-      } : undefined,
+      spanGaps: !periodMode,
       fill: false,
     }],
   };
@@ -8390,23 +8408,25 @@ function bindPlatformCostRangeControls(range) {
 
 function normalizePlatformCostRange(range) {
   const value = String(range || '').trim().toLowerCase();
-  return ['1h', '6h', '24h', '7d', '30d', 'all', 'custom'].includes(value) ? value : DEFAULT_CHART_RANGE;
+  return ['1h', '6h', '12h', '24h', '7d', '30d', 'all', 'custom'].includes(value) ? value : DEFAULT_CHART_RANGE;
 }
 
 function buildPlatformCumulativeSeries(rows, range = State.platformCostRange || '6h') {
-  let cost = 0;
+  let cost = null;
   let tokens = 0;
   const costPoints = [];
   const tokenPoints = [];
   [...rows]
     .filter(row => row && row.capturedAt)
-    .sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt))
+    .sort((a, b) => Date.parse(a.lastCapturedAt || a.capturedAt) - Date.parse(b.lastCapturedAt || b.capturedAt))
     .forEach((row) => {
       if (row.cumulativeCostUsd !== undefined || row.cumulativeTotalTokens !== undefined) {
-        cost = Number(row.cumulativeCostUsd ?? cost);
+        if (row.totalCostUsd != null || row.cumulativeCostUsd > 0) {
+          cost = Number(row.cumulativeCostUsd ?? cost);
+        }
         tokens = Number(row.cumulativeTotalTokens ?? tokens);
       } else {
-        cost += Number(row.totalCostUsd || 0);
+        if (row.totalCostUsd != null) cost = Number(cost || 0) + Number(row.totalCostUsd);
         tokens += Number(row.totalTokens || 0);
       }
       const x = new Date(row.lastCapturedAt || row.capturedAt);
@@ -8536,8 +8556,8 @@ function buildPlatformBucketSeries(rows, range = State.platformCostRange || '6h'
       const key = bucketStart.toISOString();
       const bucket = buckets.get(key) || {
         x: new Date(bucketStart.getTime() + intervalMs / 2),
-        cost: 0,
-        tokens: 0,
+        cost: null,
+        tokens: null,
         periodStart: bucketStart,
         periodEnd: new Date(bucketStart.getTime() + intervalMs),
       };
@@ -8558,6 +8578,7 @@ function platformCostRangeStartTime(range) {
   const durations = {
     '1h': 60 * 60 * 1000,
     '6h': 6 * 60 * 60 * 1000,
+    '12h': 12 * 60 * 60 * 1000,
     '24h': 24 * 60 * 60 * 1000,
     '7d': 7 * 24 * 60 * 60 * 1000,
     '30d': 30 * 24 * 60 * 60 * 1000,
@@ -8574,7 +8595,7 @@ function platformCostChartTimeBounds(range) {
 }
 
 function platformCostRangeLabel(range) {
-  const labels = { '1h': '1h', '6h': '6h', '24h': '24h', '7d': '7d', '30d': '30d', all: 'All', custom: 'Custom' };
+  const labels = { '1h': '1h', '6h': '6h', '12h': '12h', '24h': '24h', '7d': '7d', '30d': '30d', all: 'All', custom: 'Custom' };
   return labels[range] || labels[DEFAULT_CHART_RANGE] || '7d';
 }
 
@@ -8661,8 +8682,6 @@ function hasPlatformCostUsage(totals) {
 }
 
 function getPlatformCostRangeTotals(provider, range, rows) {
-  const entry = getPlatformCostEntry(provider);
-  if (!entry) return null;
   const integration = platformCostIntegrationNames[provider] || '';
   const selectedRange = normalizePlatformCostRange(range);
   const hasLoadedSelectedRange = State.platformCostHistoryRange === selectedRange
@@ -8682,7 +8701,8 @@ function getPlatformCostRangeTotals(provider, range, rows) {
       lastSeen: rangeTotals.lastCapturedAt || null,
     };
   }
-  if (selectedRange === 'all') {
+  const entry = getPlatformCostEntry(provider);
+  if (selectedRange === 'all' && entry) {
     return {
       cost: entry.totalCostUsd == null ? null : Number(entry.totalCostUsd),
       unpricedTokens: null,
@@ -8906,42 +8926,43 @@ function buildAPIIntegrationsChartDatasets(historyRows, range, metric) {
     }
     // Current lifetime totals include activity after a historical window.
     // Accumulate only the selected period instead of moving future usage into it.
-    const accumulatedBaseline = 0;
-    const costBaseline = 0;
     const color = apiIntegrationsChartColorFallback[colorIndex++ % apiIntegrationsChartColorFallback.length];
-    let runningTotal = accumulatedBaseline;
-    let runningCost = costBaseline;
-    const rawData = [...rows].sort((a,b)=>Date.parse(a.capturedAt)-Date.parse(b.capturedAt)).map((row) => {
-      let value = 0;
-      if (metric === 'tokenPerCall') {
-        const requestCount = Number(row.requestCount || 0);
-        value = requestCount > 0 ? Number(row.totalTokens || 0) / requestCount : 0;
-      } else if (metric === 'accumulatedTokens') {
-        runningTotal += Number(row.totalTokens || 0);
-        value = runningTotal;
-      } else if (metric === 'totalCostUsd') {
-        runningCost += Number(row.totalCostUsd || 0);
-        value = runningCost;
-      } else {
-        value = Number(row[metric] || 0);
-      }
-      return {
-        x: new Date(row.capturedAt),
-        y: value,
-        weight: metric === 'tokenPerCall' ? Number(row.requestCount || 0) : 1,
+    let runningTokens = 0;
+    let runningRequests = 0;
+    let runningCost = null;
+    const periodData = [];
+    const rawData = [...rows].sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt)).map((row) => {
+      const requestCount = Number(row.requestCount || 0);
+      const tokenCount = Number(row.totalTokens || 0);
+      const cost = row.totalCostUsd ?? null;
+      runningRequests += requestCount;
+      runningTokens += tokenCount;
+      if (cost != null) runningCost = Number(runningCost || 0) + Number(cost);
+
+      const cumulative = {
+        tokenPerCall: runningRequests > 0 ? runningTokens / runningRequests : null,
+        requestCount: runningRequests,
+        accumulatedTokens: runningTokens,
+        totalCostUsd: runningCost,
       };
+      const period = {
+        tokenPerCall: requestCount > 0 ? tokenCount / requestCount : null,
+        requestCount,
+        accumulatedTokens: tokenCount,
+        totalCostUsd: cost,
+      };
+      periodData.push({
+        x: new Date(row.capturedAt),
+        y: period[metric],
+        weight: metric === 'tokenPerCall' ? requestCount : 1,
+      });
+      return { x: new Date(row.lastCapturedAt || row.capturedAt), y: cumulative[metric] };
     });
     const processed = {
       data: rawData,
       gapSegments: new Set(),
       pointRadii: rawData.map(() => 2),
     };
-    const barStrategy = metric === 'tokenPerCall'
-      ? 'average'
-      : (metric === 'accumulatedTokens' || metric === 'totalCostUsd' ? 'delta' : 'sum');
-    const deltaBaseline = metric === 'accumulatedTokens'
-      ? accumulatedBaseline
-      : (metric === 'totalCostUsd' ? costBaseline : null);
     datasets.push({
       label: integrationName,
       data: processed.data,
@@ -8954,8 +8975,9 @@ function buildAPIIntegrationsChartDatasets(historyRows, range, metric) {
       pointHoverRadius: 4,
       spanGaps: false,
       segment: getSegmentStyle(processed.gapSegments, color.border),
-      _barStrategy: barStrategy,
-      _deltaBaseline: deltaBaseline,
+      _barStrategy: metric === 'tokenPerCall' ? 'average' : 'sum',
+      _serverBucketMs: Number(rows[0]?.bucketSeconds || 0) * 1000,
+      _periodData: periodData,
       _accessibleValueType: metric,
     });
     return datasets;
@@ -8963,10 +8985,10 @@ function buildAPIIntegrationsChartDatasets(historyRows, range, metric) {
 }
 
 const apiIntegrationsMetricTitle = {
-  tokenPerCall: 'Tokens per request',
-  requestCount: 'API requests',
-  accumulatedTokens: 'Accumulated tokens',
-  totalCostUsd: 'Cost (USD)',
+  tokenPerCall: ['Running average tokens per request', 'Average tokens per request'],
+  requestCount: ['Cumulative requests', 'Requests per period'],
+  accumulatedTokens: ['Cumulative tokens', 'Tokens per period'],
+  totalCostUsd: ['Cumulative priced cost (USD)', 'Priced cost per period (USD)'],
 };
 
 function renderAPIIntegrationsChart(range = State.currentRange || DEFAULT_CHART_RANGE) {
@@ -8976,7 +8998,15 @@ function renderAPIIntegrationsChart(range = State.currentRange || DEFAULT_CHART_
   const metric = normalizeAPIIntegrationsMetric(State.apiIntegrationsSelectedMetric);
   State.apiIntegrationsSelectedMetric = metric;
   const datasets = buildAPIIntegrationsChartDatasets(State.apiIntegrationsHistory || {}, range, metric);
-  setMainChartDatasets(datasets, range, { cap: false });
+  const historyWindow = State.apiIntegrationsHistoryWindow;
+  const min = Date.parse(historyWindow?.windowStart || '');
+  const max = Date.parse(historyWindow?.windowEnd || '');
+  setMainChartDatasets(datasets, range, {
+    ...historyWindow,
+    xBounds: range !== 'all' && Number.isFinite(min) && Number.isFinite(max) && min < max ? { min, max } : null,
+    cap: false,
+    emptyMessage: metric === 'totalCostUsd' ? 'No priced cost available for this range.' : undefined,
+  });
 }
 
 function buildFixedDatasetsForRows(rows, range, configs) {
