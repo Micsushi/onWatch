@@ -30,7 +30,7 @@ collector deployments.
 
 ## Notifications
 
-The central Server2 deployment enables `ONWATCH_QUIET_WEEKLY_ALERTS=true`.
+The central S2 deployment enables `ONWATCH_QUIET_WEEKLY_ALERTS=true`.
 Only Codex and Anthropic all-model weekly usage can notify: below 50% at
 halfway through the seven-day cycle, with a 90-minute polling grace period.
 One attempt per provider per seven days is persisted across restarts, shared
@@ -57,7 +57,7 @@ The legacy settings below apply when this deployment policy is disabled.
 
 The [central hosting runbook](central-hosting-operations.md) owns deployment,
 collector enrollment, storage and recovery. Its current topology uses one
-canonical Server2 service and shared Authelia gateways. The deployed dashboard
+canonical S2 service and shared Authelia gateways. The deployed dashboard
 trusts the authenticated proxy; its alternate tailnet route uses the same
 protection. Local Windows mode keeps built-in authentication by default.
 

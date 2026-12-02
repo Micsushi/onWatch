@@ -5,7 +5,7 @@
 Track usage across [Synthetic](https://synthetic.new), [Z.ai](https://z.ai), [Anthropic](https://anthropic.com), [Codex](https://openai.com/codex), [GitHub Copilot](https://github.com/features/copilot), [MiniMax](https://platform.minimax.io), [Gemini CLI](docs/GEMINI_SETUP.md), [Cursor](docs/CURSOR_SETUP.md), and Antigravity in one place.
 See history, get alerts, and open a local web dashboard before you hit throttling or run over budget. Additionally, you can ingest local telemetry from your own API-driven workflows with API Integrations, keeping track of token use and spending across multiple providers.
 
-This fork is tuned for my local Windows setup and server1 homelab deployment. See [Personal Fork Changes](docs/PERSONAL_FORK_CHANGES.md) for the current fork-specific behavior, UI changes, deployment notes, and remaining TODOs.
+This fork is tuned for my local Windows setup and S1 homelab deployment. See [Personal Fork Changes](docs/PERSONAL_FORK_CHANGES.md) for the current fork-specific behavior, UI changes, deployment notes, and remaining TODOs.
 
 onWatch fills the gap between "current usage snapshot" and the historical, per-cycle, cross-session view that developers actually need. It runs as a lightweight background agent (<50 MB RAM with all nine providers polling in parallel), stores historical data in SQLite, and serves a Material Design 3 web dashboard with dark/light mode.
 
@@ -299,7 +299,7 @@ All agents run as parallel goroutines. Each polls its API at the configured inte
 
 ## CLI Reference
 
-For a canonical Server2 deployment with collector-only devices, see [Central Hosting Operations](docs/central-hosting-operations.md). It covers enrollment, ownership, live sync, migration, backup, cutover, rollback, and monitoring. Portable import/export remains a migration tool, not continuous synchronization.
+For a canonical S2 deployment with collector-only devices, see [Central Hosting Operations](docs/central-hosting-operations.md). It covers enrollment, ownership, live sync, migration, backup, cutover, rollback, and monitoring. Portable import/export remains a migration tool, not continuous synchronization.
 
 Portable data commands work the same on macOS, Linux, and Windows:
 

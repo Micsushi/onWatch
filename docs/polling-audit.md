@@ -52,6 +52,6 @@ Quota Wake unit, worker failure, worker scheduling, and fallback tests passed
 before repair. Added regressions reproduced expiry, token overwrite, unsafe
 acknowledgements, and partial-write failures before the fixes.
 
-The Server2 cutover requires fresh observations from the intended devices,
+The S2 cutover requires fresh observations from the intended devices,
 verified private ingestion, dashboard authentication, and a current backup.
 Old full daemons must remain available until those checks pass.
