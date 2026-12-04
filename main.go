@@ -1688,6 +1688,15 @@ func run() error {
 			}
 		}()
 	}
+	var historyRetentionDone <-chan struct{}
+	if cfg.CentralServer && cfg.APIIntegrationsRetention > 0 {
+		done := make(chan struct{})
+		historyRetentionDone = done
+		go func() {
+			defer close(done)
+			maintainCentralHistory(ctx, db, cfg.APIIntegrationsRetention, logger)
+		}()
+	}
 	if runtime.GOOS == "darwin" && menubar.IsSupported() {
 		go func() {
 			if waitForServerReady(cfg.Port, 10*time.Second) {
@@ -1744,6 +1753,9 @@ func run() error {
 	agentMgr.StopAll()
 	<-pollHealthMonitorDone
 	<-quotaChartDone
+	if historyRetentionDone != nil {
+		<-historyRetentionDone
+	}
 	if centralMonitorDone != nil {
 		<-centralMonitorDone
 	}

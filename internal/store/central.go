@@ -522,7 +522,7 @@ func (s *Store) StoreIngestBatch(device *Device, events []ingest.Event, now time
 	if device == nil {
 		return nil, fmt.Errorf("device is required")
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.beginHistoryWrite()
 	if err != nil {
 		return nil, err
 	}
@@ -571,8 +571,17 @@ func storeIngestEvent(tx *sql.Tx, deviceID string, event ingest.Event, now time.
 			result.Status = "duplicate"
 			return result, nil
 		}
+		if targetTable == compactedUsageReceiptTarget && strings.HasPrefix(priorPayloadJSON, compactedUsagePayloadPrefix) {
+			projected, projectionErr := compactedUsagePayload(string(event.Payload))
+			if projectionErr == nil && subtle.ConstantTimeCompare([]byte(priorPayloadJSON), []byte(projected)) == 1 {
+				result.Status = "duplicate"
+				return result, nil
+			}
+			result.Status, result.Code = "rejected", "event_payload_conflict"
+			return result, nil
+		}
 		if event.Kind == "usage_event" && jsonIsEnrichment([]byte(priorPayloadJSON), event.Payload) {
-			if targetTable == "api_integration_usage_compacted_fingerprints" {
+			if targetTable == compactedUsageReceiptTarget {
 				// The aggregate already includes this request. Detailed metadata was
 				// deliberately discarded, so acknowledge replay without recreating it.
 				result.Status = "duplicate"
@@ -606,9 +615,6 @@ func storeIngestEvent(tx *sql.Tx, deviceID string, event ingest.Event, now time.
 			result.Status, result.Code = "rejected", "payload_envelope_mismatch"
 			return result, nil
 		}
-		if err := recordSubscriptionTelemetry(tx, eventRecord); err != nil {
-			return result, err
-		}
 		metadata, storedMetadata := normalizedAPIIntegrationMetadata(eventRecord)
 		fillMissingAgentUsageCost(eventRecord, metadata)
 		insert, err := tx.Exec(`INSERT OR IGNORE INTO api_integration_usage_events (
@@ -640,9 +646,15 @@ func storeIngestEvent(tx *sql.Tx, deviceID string, event ingest.Event, now time.
 				if !compacted {
 					return result, err
 				}
-				// The compaction trigger ignored this replay. Retain a receipt that
-				// names its real tombstone, not a nonexistent raw row or ID zero.
-				targetTable, targetID = "api_integration_usage_compacted_fingerprints", eventRecord.Fingerprint
+				matches, err := matchesCompactedUsageReceipt(tx, eventRecord.Fingerprint, string(event.Payload))
+				if err != nil {
+					return result, err
+				}
+				if !matches {
+					result.Status, result.Code = "rejected", "event_payload_conflict"
+					return result, nil
+				}
+				targetTable, targetID = compactedUsageReceiptTarget, eventRecord.Fingerprint
 			} else if err != nil {
 				return result, err
 			}
@@ -650,6 +662,9 @@ func storeIngestEvent(tx *sql.Tx, deviceID string, event ingest.Event, now time.
 		}
 		if targetTable == "" {
 			targetTable, targetID = "api_integration_usage_events", fmt.Sprintf("%d", id)
+			if err := recordSubscriptionTelemetry(tx, eventRecord); err != nil {
+				return result, err
+			}
 		}
 	} else {
 		var ownerKind string
@@ -689,12 +704,21 @@ func storeIngestEvent(tx *sql.Tx, deviceID string, event ingest.Event, now time.
 	}
 
 	if result.Status == "accepted" || result.Status == "duplicate" {
+		payload := string(ingest.CanonicalPayload(event.Payload))
+		if targetTable == compactedUsageReceiptTarget {
+			payload, err = compactedUsagePayload(payload)
+			if err != nil {
+				return result, err
+			}
+		}
 		if _, err := tx.Exec(`INSERT INTO ingest_receipts(device_id, event_id, immutable_digest, payload_digest, payload_json, event_kind, status, target_table, target_record_id, accepted_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			deviceID, event.EventID, immutableDigest, payloadDigest, string(ingest.CanonicalPayload(event.Payload)), event.Kind, result.Status, targetTable, targetID, now.UTC().Format(time.RFC3339Nano)); err != nil {
+			deviceID, event.EventID, immutableDigest, payloadDigest, payload, event.Kind, result.Status, targetTable, targetID, now.UTC().Format(time.RFC3339Nano)); err != nil {
 			return result, err
 		}
-		if _, err := tx.Exec(`INSERT INTO observation_provenance(target_table, target_record_id, device_id, event_id, observed_at) VALUES(?, ?, ?, ?, ?)`, targetTable, targetID, deviceID, event.EventID, event.CapturedAt.UTC().Format(time.RFC3339Nano)); err != nil {
-			return result, err
+		if targetTable != compactedUsageReceiptTarget {
+			if _, err := tx.Exec(`INSERT INTO observation_provenance(target_table, target_record_id, device_id, event_id, observed_at) VALUES(?, ?, ?, ?, ?)`, targetTable, targetID, deviceID, event.EventID, event.CapturedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+				return result, err
+			}
 		}
 	}
 	return result, nil

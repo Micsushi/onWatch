@@ -12,6 +12,14 @@ type APIIntegrationUsageGroup struct {
 	IntegrationName, Provider, AccountName, Model, ReasoningEffort, Mode, SpeedMode string
 }
 
+const apiIntegrationTokenSplit = "input_tokens + cached_input_tokens + cache_creation_input_tokens + output_tokens + reasoning_output_tokens"
+const apiIntegrationTotalOnly = "cost_usd IS NULL AND total_tokens > 0 AND prompt_tokens + completion_tokens + " + apiIntegrationTokenSplit + " = 0"
+
+// Older Codex total-only counters describe context rather than billable requests.
+const apiIntegrationLikelyCodexContext = `CASE WHEN integration_name = 'Codex CLI' AND json_valid(metadata_json)
+	THEN json_type(metadata_json, '$.quota_telemetry') IS NOT NULL
+		AND json_type(metadata_json, '$.codex_usage_counter_advanced') IS NOT 'true' ELSE 0 END`
+
 type APIIntegrationSplitEstimate struct {
 	Tokens                   int     `json:"tokens"`
 	CostUSD                  float64 `json:"costUsd"`
@@ -42,24 +50,21 @@ func (e *APIIntegrationSplitEstimate) Add(other APIIntegrationSplitEstimate) {
 func (s *Store) EstimateAPIIntegrationMissingSplits(start, end time.Time, integration string) (map[APIIntegrationUsageGroup]APIIntegrationSplitEstimate, error) {
 	const supported = "integration_name IN ('Codex CLI', 'Claude Code', 'Gemini CLI', 'Antigravity')"
 	const group = "integration_name, provider, account_name, model, reasoning_effort, mode, speed_mode"
-	const split = "input_tokens + cached_input_tokens + cache_creation_input_tokens + output_tokens + reasoning_output_tokens"
+	const split = apiIntegrationTokenSplit
 	startRaw, endRaw := start.Format(time.RFC3339Nano), end.Format(time.RFC3339Nano)
-	// Older Codex records lost the compaction event and cumulative counters. Their quota
-	// metadata still identifies the total-only records as Codex token-count messages.
-	const codexContext = `CASE WHEN integration_name = 'Codex CLI' AND json_valid(metadata_json)
-		THEN json_type(metadata_json, '$.quota_telemetry') IS NOT NULL
-			AND json_type(metadata_json, '$.codex_usage_counter_advanced') IS NOT 'true' ELSE 0 END`
-	query := `SELECT ` + group + `, captured_at, total_tokens, 1, 0, ` + codexContext + `
+	query := `SELECT ` + group + `, captured_at, total_tokens, 1, 0, ` + apiIntegrationLikelyCodexContext + `
 		FROM api_integration_usage_events
 		WHERE captured_at COLLATE ONWATCH_RFC3339 >= ? AND captured_at COLLATE ONWATCH_RFC3339 < ?
 		AND (? = '' OR integration_name = ?) AND ` + supported + `
-		AND cost_usd IS NULL AND total_tokens > 0 AND prompt_tokens + completion_tokens + ` + split + ` = 0
+		AND ` + apiIntegrationTotalOnly + `
 		UNION ALL
-		SELECT ` + group + `, last_captured_at, total_tokens, request_count, 1, 0
+		SELECT ` + group + `, last_captured_at, total_tokens, request_count, 1, detail_kind = 'context'
 		FROM api_integration_usage_hourly
 		WHERE hour_start < ? AND last_captured_at COLLATE ONWATCH_RFC3339 >= ?
 		AND (? = '' OR integration_name = ?) AND ` + supported + `
-		AND total_cost_usd = 0 AND request_count > 0 AND total_tokens > 0 AND prompt_tokens + completion_tokens + ` + split + ` = 0`
+		AND (detail_kind IN ('context', 'total_only') OR
+			(detail_kind = '' AND total_cost_usd = 0 AND request_count > 0 AND total_tokens > 0
+				AND prompt_tokens + completion_tokens + ` + split + ` = 0))`
 	rows, err := s.db.Query(query, startRaw, endRaw, integration, integration, endRaw, startRaw, integration, integration)
 	if err != nil {
 		return nil, fmt.Errorf("query total-only API usage: %w", err)

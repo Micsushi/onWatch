@@ -21,7 +21,7 @@ import (
 	"github.com/onllm-dev/onwatch/v2/internal/ingest"
 )
 
-const TransferFormatVersion = 2
+const TransferFormatVersion = 3
 
 const (
 	maxTransferArchiveSize  int64 = 1 << 30
@@ -107,7 +107,7 @@ var transferTables = []transferTable{
 	{name: "cursor_quota_values", id: "id", columns: []string{"snapshot_id", "quota_name", "used", "limit_value", "utilization", "format", "resets_at"}, parentTable: "cursor_snapshots", parentColumn: "snapshot_id"},
 	{name: "cursor_reset_cycles", id: "id", columns: []string{"quota_name", "cycle_start", "cycle_end", "resets_at", "peak_utilization", "total_delta"}, mutable: true},
 	{name: "api_integration_usage_events", id: "id", columns: []string{"captured_at", "integration_name", "provider", "account_name", "model", "request_id", "prompt_tokens", "completion_tokens", "total_tokens", "cost_usd", "latency_ms", "metadata_json", "source_path", "fingerprint", "created_at"}},
-	{name: "api_integration_usage_hourly", id: "id", columns: []string{"origin_scope", "hour_start", "integration_name", "provider", "account_name", "model", "reasoning_effort", "mode", "speed_mode", "request_count", "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "cached_input_tokens", "cache_creation_input_tokens", "output_tokens", "reasoning_output_tokens", "total_cost_usd", "first_captured_at", "last_captured_at"}},
+	{name: "api_integration_usage_hourly", id: "id", columns: []string{"origin_scope", "hour_start", "integration_name", "provider", "account_name", "model", "reasoning_effort", "mode", "speed_mode", "request_count", "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "cached_input_tokens", "cache_creation_input_tokens", "output_tokens", "reasoning_output_tokens", "total_cost_usd", "first_captured_at", "last_captured_at", "priced_requests", "unpriced_tokens", "cache_creation_1h_input_tokens", "source_device", "subscription_plan", "speed_source", "detail_kind"}},
 	{name: "central_quota_snapshots", id: "id", columns: []string{"provider", "external_account_id", "account_label", "captured_at", "created_at"}},
 	{name: "central_quota_values", id: "id", columns: []string{"snapshot_id", "metric_name", "value", "limit_value", "unit", "resets_at", "status"}, parentTable: "central_quota_snapshots", parentColumn: "snapshot_id"},
 }
@@ -134,6 +134,18 @@ var safeProviderSettingFields = map[string]bool{
 type transferOrigin struct {
 	OriginID       string
 	OriginRecordID string
+}
+
+type transferUsageOverlap struct {
+	compactedOrigins    map[transferOrigin]struct{}
+	retainedHourlyRows  map[transferOrigin]struct{}
+	legacyRetainedHours map[string]struct{}
+	importedHourlyRows  map[transferOrigin]transferHourlyRow
+}
+
+type transferHourlyRow struct {
+	localID   string
+	hourStart string
 }
 
 // TransferInstallationID returns the stable random ID used to distinguish
@@ -230,6 +242,23 @@ func (s *Store) ExportData(w io.Writer, opts ExportOptions) (TransferManifest, e
 		return TransferManifest{}, err
 	}
 	hasImportedProvenance := importedCount > 0
+	formatVersion := 2
+	var extendedUsage bool
+	if err := sourceTx.QueryRow(`SELECT
+		EXISTS(SELECT 1 FROM api_integration_usage_compacted_fingerprints) OR
+		EXISTS(SELECT 1 FROM api_integration_usage_hourly h
+			WHERE priced_requests <> 0 OR unpriced_tokens <> 0 OR cache_creation_1h_input_tokens IS NOT NULL
+			   OR source_device <> '' OR subscription_plan <> '' OR speed_source <> '' OR detail_kind <> ''
+			   OR (origin_scope <> 'local' AND origin_scope <> COALESCE((
+				SELECT origin_id FROM data_transfer_records
+				WHERE table_name='api_integration_usage_hourly' AND local_record_id=CAST(h.id AS TEXT)
+				ORDER BY origin_id, origin_record_id LIMIT 1
+			   ), ?)))`, installationID).Scan(&extendedUsage); err != nil {
+		return TransferManifest{}, fmt.Errorf("store.ExportData: determine transfer format: %w", err)
+	}
+	if extendedUsage {
+		formatVersion = TransferFormatVersion
+	}
 
 	temp, err := os.CreateTemp("", "onwatch-transfer-*.sqlite")
 	if err != nil {
@@ -268,6 +297,15 @@ func (s *Store) ExportData(w io.Writer, opts ExportOptions) (TransferManifest, e
 		return TransferManifest{}, err
 	}
 	for _, table := range transferTables {
+		if formatVersion < 3 && table.name == "api_integration_usage_hourly" {
+			legacyColumns := make([]string, 0, len(table.columns))
+			for _, column := range table.columns {
+				if !isAddedHourlyTransferColumn(column) {
+					legacyColumns = append(legacyColumns, column)
+				}
+			}
+			table.columns = legacyColumns
+		}
 		if err := s.exportTransferTable(sourceTx, exportTx, table, installationID, hasImportedProvenance, counts); err != nil {
 			exportTx.Rollback()
 			transferDB.Close()
@@ -284,6 +322,13 @@ func (s *Store) ExportData(w io.Writer, opts ExportOptions) (TransferManifest, e
 		transferDB.Close()
 		return TransferManifest{}, err
 	}
+	if formatVersion >= 3 {
+		if err := exportCompactedUsageFingerprints(sourceTx, exportTx, installationID, counts); err != nil {
+			exportTx.Rollback()
+			transferDB.Close()
+			return TransferManifest{}, err
+		}
+	}
 	if err := exportTx.Commit(); err != nil {
 		transferDB.Close()
 		return TransferManifest{}, fmt.Errorf("store.ExportData: commit transfer transaction: %w", err)
@@ -297,7 +342,7 @@ func (s *Store) ExportData(w io.Writer, opts ExportOptions) (TransferManifest, e
 		return TransferManifest{}, err
 	}
 	manifest := TransferManifest{
-		FormatVersion:  TransferFormatVersion,
+		FormatVersion:  formatVersion,
 		AppVersion:     opts.AppVersion,
 		ExportedAt:     time.Now().UTC(),
 		InstallationID: installationID,
@@ -695,6 +740,193 @@ func (s *Store) exportCentralTransferMetadata(source *sql.Tx, dest *sql.Tx, inst
 	return ownerRows.Err()
 }
 
+func exportCompactedUsageFingerprints(source, dest *sql.Tx, installationID string, counts map[string]int) error {
+	if _, err := dest.Exec(`CREATE TABLE transfer_compacted_usage_fingerprints (
+		fingerprint TEXT PRIMARY KEY,
+		captured_at TEXT NOT NULL,
+		hourly_origin_id TEXT,
+		hourly_origin_record_id TEXT,
+		CHECK ((hourly_origin_id IS NULL) = (hourly_origin_record_id IS NULL))
+	) WITHOUT ROWID`); err != nil {
+		return fmt.Errorf("store.ExportData: create compacted usage fingerprint section: %w", err)
+	}
+	rows, err := source.Query(`SELECT f.fingerprint, f.captured_at, f.hourly_id,
+		CASE WHEN h.id IS NOT NULL THEN COALESCE(r.origin_id, ?) END,
+		CASE WHEN h.id IS NOT NULL THEN COALESCE(r.origin_record_id, CAST(h.id AS TEXT)) END
+		FROM api_integration_usage_compacted_fingerprints f
+		LEFT JOIN api_integration_usage_hourly h ON h.id=f.hourly_id
+		LEFT JOIN data_transfer_records r ON r.rowid = (
+			SELECT candidate.rowid FROM data_transfer_records candidate
+			WHERE candidate.table_name='api_integration_usage_hourly' AND candidate.local_record_id=CAST(h.id AS TEXT)
+			ORDER BY candidate.origin_id, candidate.origin_record_id LIMIT 1)
+		ORDER BY f.fingerprint`, installationID)
+	if err != nil {
+		return fmt.Errorf("store.ExportData: read compacted usage fingerprints: %w", err)
+	}
+	defer rows.Close()
+	insert, err := dest.Prepare(`INSERT INTO transfer_compacted_usage_fingerprints
+		(fingerprint, captured_at, hourly_origin_id, hourly_origin_record_id) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	for rows.Next() {
+		var fingerprint, capturedAt string
+		var localHour sql.NullInt64
+		var originID, recordID sql.NullString
+		if err := rows.Scan(&fingerprint, &capturedAt, &localHour, &originID, &recordID); err != nil {
+			return err
+		}
+		if localHour.Valid && (!originID.Valid || !recordID.Valid) {
+			return fmt.Errorf("store.ExportData: compacted usage fingerprint references a missing hourly row")
+		}
+		if _, err := insert.Exec(fingerprint, capturedAt, nullableStringValue(originID), nullableStringValue(recordID)); err != nil {
+			return fmt.Errorf("store.ExportData: save compacted usage fingerprint: %w", err)
+		}
+		counts["api_integration_usage_compacted_fingerprints"]++
+	}
+	return rows.Err()
+}
+
+func importCompactedUsageFingerprints(tx *sql.Tx, source *sql.DB, hasMembership bool, usageOverlap transferUsageOverlap, summary *ImportSummary) error {
+	columns := "NULL, NULL"
+	if hasMembership {
+		columns = "hourly_origin_id, hourly_origin_record_id"
+	}
+	rows, err := source.Query(`SELECT fingerprint, captured_at, ` + columns + ` FROM transfer_compacted_usage_fingerprints ORDER BY fingerprint`)
+	if err != nil {
+		return fmt.Errorf("store.ImportData: read compacted usage fingerprints: %w", err)
+	}
+	defer rows.Close()
+	check, err := tx.Prepare(`SELECT
+		EXISTS(SELECT 1 FROM api_integration_usage_events WHERE fingerprint=?),
+		EXISTS(SELECT 1 FROM api_integration_usage_compacted_fingerprints
+			WHERE fingerprint=? AND captured_at COLLATE ONWATCH_RFC3339 <> ?)
+	`)
+	if err != nil {
+		return err
+	}
+	defer check.Close()
+	insert, err := tx.Prepare(`INSERT INTO api_integration_usage_compacted_fingerprints (fingerprint, captured_at)
+		VALUES (?, ?) ON CONFLICT(fingerprint) DO NOTHING`)
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	for rows.Next() {
+		var fingerprint, capturedAt string
+		var originID, recordID sql.NullString
+		if err := rows.Scan(&fingerprint, &capturedAt, &originID, &recordID); err != nil {
+			return err
+		}
+		if originID.Valid != recordID.Valid || (originID.Valid && (originID.String == "" || recordID.String == "")) {
+			return fmt.Errorf("store.ImportData: incomplete compacted usage fingerprint membership")
+		}
+		decoded, err := hex.DecodeString(fingerprint)
+		if err != nil || len(decoded) != sha256.Size || fingerprint != strings.ToLower(fingerprint) {
+			return fmt.Errorf("store.ImportData: invalid compacted usage fingerprint")
+		}
+		captured, err := time.Parse(time.RFC3339Nano, capturedAt)
+		if err != nil {
+			return fmt.Errorf("store.ImportData: invalid compacted usage timestamp: %w", err)
+		}
+		// A portable import adds history. It cannot replace existing raw rows
+		// with an archived representation without an explicit reconciliation.
+		var hasRaw, conflicts bool
+		if err := check.QueryRow(fingerprint, fingerprint, capturedAt).Scan(&hasRaw, &conflicts); err != nil {
+			return err
+		}
+		if hasRaw {
+			return fmt.Errorf("store.ImportData: raw and hourly history overlap for the same usage event; reconcile the source archive before importing")
+		}
+		if conflicts {
+			return fmt.Errorf("store.ImportData: conflicting compacted usage timestamp")
+		}
+		result, err := insert.Exec(fingerprint, capturedAt)
+		if err != nil {
+			return fmt.Errorf("store.ImportData: save compacted usage fingerprint: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 1 {
+			incrementImportSummary(summary, "api_integration_usage_compacted_fingerprints", "inserted")
+		} else {
+			if originID.Valid {
+				usageOverlap.retainedHourlyRows[transferOrigin{OriginID: originID.String, OriginRecordID: recordID.String}] = struct{}{}
+			} else {
+				usageOverlap.legacyRetainedHours[captured.UTC().Format(chartHourLayout)] = struct{}{}
+			}
+			incrementImportSummary(summary, "api_integration_usage_compacted_fingerprints", "skipped")
+		}
+	}
+	return rows.Err()
+}
+
+func transferCompactedUsageHasMembership(source *sql.DB) (bool, error) {
+	var columns int
+	if err := source.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('transfer_compacted_usage_fingerprints')
+		WHERE name IN ('hourly_origin_id', 'hourly_origin_record_id')`).Scan(&columns); err != nil {
+		return false, err
+	}
+	if columns == 1 {
+		return false, fmt.Errorf("store.ImportData: incomplete compacted usage fingerprint schema")
+	}
+	return columns == 2, nil
+}
+
+func linkImportedCompactedUsageFingerprints(tx *sql.Tx, source *sql.DB, hourlyRows map[transferOrigin]transferHourlyRow) error {
+	rows, err := source.Query(`SELECT fingerprint, captured_at, hourly_origin_id, hourly_origin_record_id
+		FROM transfer_compacted_usage_fingerprints WHERE hourly_origin_id IS NOT NULL ORDER BY fingerprint`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	link, err := tx.Prepare(`UPDATE api_integration_usage_compacted_fingerprints SET hourly_id=?
+		WHERE fingerprint=? AND hourly_id IS NULL`)
+	if err != nil {
+		return err
+	}
+	defer link.Close()
+	check, err := tx.Prepare(`SELECT EXISTS(SELECT 1 FROM api_integration_usage_compacted_fingerprints
+		WHERE fingerprint=? AND hourly_id=?)`)
+	if err != nil {
+		return err
+	}
+	defer check.Close()
+	for rows.Next() {
+		var fingerprint, capturedAt string
+		var origin transferOrigin
+		if err := rows.Scan(&fingerprint, &capturedAt, &origin.OriginID, &origin.OriginRecordID); err != nil {
+			return err
+		}
+		hourly, found := hourlyRows[origin]
+		captured, err := time.Parse(time.RFC3339Nano, capturedAt)
+		if !found || err != nil || hourly.hourStart != captured.UTC().Format(chartHourLayout) {
+			return fmt.Errorf("store.ImportData: compacted usage fingerprint has no matching hourly row")
+		}
+		result, err := link.Exec(hourly.localID, fingerprint)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			var matches bool
+			if err := check.QueryRow(fingerprint, hourly.localID).Scan(&matches); err != nil {
+				return err
+			}
+			if !matches {
+				return fmt.Errorf("store.ImportData: compacted usage fingerprint belongs to a different hourly row")
+			}
+		}
+	}
+	return rows.Err()
+}
+
 func sanitizeTransferSetting(key, value string) (string, bool) {
 	switch key {
 	case "notifications":
@@ -888,8 +1120,29 @@ func (s *Store) ImportData(r io.Reader) (ImportSummary, error) {
 	if err != nil {
 		return summary, err
 	}
+	usageOverlap := transferUsageOverlap{
+		compactedOrigins:    make(map[transferOrigin]struct{}),
+		retainedHourlyRows:  make(map[transferOrigin]struct{}),
+		legacyRetainedHours: make(map[string]struct{}),
+		importedHourlyRows:  make(map[transferOrigin]transferHourlyRow),
+	}
+	var hasFingerprintMembership bool
+	if manifest.FormatVersion >= 3 {
+		hasFingerprintMembership, err = transferCompactedUsageHasMembership(source)
+		if err != nil {
+			return summary, err
+		}
+		if err := importCompactedUsageFingerprints(tx, source, hasFingerprintMembership, usageOverlap, &summary); err != nil {
+			return summary, err
+		}
+	}
 	for _, table := range transferTables {
-		if err := importTransferTable(tx, source, table, accountMap, localInstallationID, &summary); err != nil {
+		if err := importTransferTable(tx, source, table, accountMap, localInstallationID, usageOverlap, &summary); err != nil {
+			return summary, err
+		}
+	}
+	if hasFingerprintMembership {
+		if err := linkImportedCompactedUsageFingerprints(tx, source, usageOverlap.importedHourlyRows); err != nil {
 			return summary, err
 		}
 	}
@@ -897,14 +1150,28 @@ func (s *Store) ImportData(r io.Reader) (ImportSummary, error) {
 		return summary, err
 	}
 	if manifest.FormatVersion >= 2 {
-		if err := importCentralTransferMetadata(tx, source, localInstallationID, manifest.InstallationID, &summary); err != nil {
+		if err := importCentralTransferMetadata(tx, source, localInstallationID, manifest.InstallationID, usageOverlap.compactedOrigins, &summary); err != nil {
 			return summary, err
 		}
 	}
-	// A raw archive and its later hourly compaction are alternate representations.
-	// Refuse ambiguous overlap rather than silently increasing usage totals.
+	// Imported hourly rows may overlap raw usage without a membership proof.
+	// Locally compacted rows retain fingerprints and can accept new late events.
 	var overlap int
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM api_integration_usage_hourly h CROSS JOIN api_integration_usage_events e ON e.integration_name=h.integration_name AND e.provider=h.provider AND e.account_name=h.account_name AND e.model=h.model AND e.reasoning_effort=h.reasoning_effort AND e.mode=h.mode AND e.speed_mode=h.speed_mode AND e.captured_at COLLATE ONWATCH_RFC3339>=h.first_captured_at COLLATE ONWATCH_RFC3339 AND e.captured_at COLLATE ONWATCH_RFC3339<=h.last_captured_at COLLATE ONWATCH_RFC3339 CROSS JOIN data_transfer_records d ON d.table_name='api_integration_usage_events' AND d.local_record_id=CAST(e.id AS TEXT) WHERE d.origin_id=h.origin_scope)`).Scan(&overlap)
+	err = tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM api_integration_usage_hourly h
+		CROSS JOIN api_integration_usage_events e ON e.integration_name=h.integration_name
+			AND e.provider=h.provider AND e.account_name=h.account_name AND e.model=h.model
+			AND e.reasoning_effort=h.reasoning_effort AND e.mode=h.mode AND e.speed_mode=h.speed_mode
+			AND e.captured_at COLLATE ONWATCH_RFC3339>=h.first_captured_at COLLATE ONWATCH_RFC3339
+			AND e.captured_at COLLATE ONWATCH_RFC3339<=h.last_captured_at COLLATE ONWATCH_RFC3339
+		CROSS JOIN data_transfer_records d ON d.table_name='api_integration_usage_events'
+			AND d.local_record_id=CAST(e.id AS TEXT)
+		WHERE d.origin_id=h.origin_scope AND EXISTS (
+			SELECT 1 FROM data_transfer_records imported
+			WHERE imported.table_name='api_integration_usage_hourly'
+				AND imported.local_record_id=CAST(h.id AS TEXT)
+		)
+	)`).Scan(&overlap)
 	if err != nil {
 		return summary, err
 	}
@@ -1031,6 +1298,9 @@ func validateTransferDatabase(db *sql.DB, formatVersion int) error {
 		required["transfer_observation_provenance"] = false
 		required["transfer_poll_owners"] = false
 	}
+	if formatVersion >= 3 {
+		required["transfer_compacted_usage_fingerprints"] = false
+	}
 	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
 		return fmt.Errorf("store.ImportData: inspect transfer schema: %w", err)
@@ -1088,6 +1358,9 @@ func validateTransferTableColumns(db *sql.DB, formatVersion int) error {
 		requiredColumns["transfer_devices"] = []string{"device_id", "name", "platform", "created_at", "revoked_at"}
 		requiredColumns["transfer_observation_provenance"] = []string{"target_table", "target_origin_id", "target_origin_record_id", "device_id", "event_id", "observed_at"}
 		requiredColumns["transfer_poll_owners"] = []string{"origin_record_id", "provider", "external_account_id", "owner_kind", "device_id", "effective_at", "ended_at"}
+	}
+	if formatVersion >= 3 {
+		requiredColumns["transfer_compacted_usage_fingerprints"] = []string{"fingerprint", "captured_at"}
 	}
 	for table, columns := range requiredColumns {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
@@ -1309,7 +1582,7 @@ func inspectTransferHistory(source *sql.DB) ([]string, *time.Time, *time.Time, e
 	return origins, earliest, latest, nil
 }
 
-func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accountMap map[string]string, localInstallationID string, summary *ImportSummary) error {
+func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accountMap map[string]string, localInstallationID string, usageOverlap transferUsageOverlap, summary *ImportSummary) error {
 	rows, err := source.Query(`
 		SELECT origin_id, origin_record_id, payload_json,
 		       parent_origin_id, parent_origin_record_id, account_origin_id, account_origin_record_id
@@ -1337,6 +1610,15 @@ func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accoun
 				return fmt.Errorf("store.ImportData: invalid usage fingerprint")
 			}
 		}
+		if table.name == "api_integration_usage_hourly" {
+			scope, ok := payload["origin_scope"].(string)
+			if !ok || scope == "" {
+				return fmt.Errorf("store.ImportData: invalid hourly origin scope")
+			}
+			if scope == "local" && origin.OriginID != localInstallationID {
+				payload["origin_scope"] = origin.OriginID
+			}
+		}
 		if localID, ok, err := findImportedLocalID(tx, table.name, origin, localInstallationID); err != nil {
 			return err
 		} else if ok {
@@ -1352,6 +1634,13 @@ func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accoun
 				}
 				continue
 			}
+			if table.name == "api_integration_usage_hourly" {
+				if err := verifyImportedHourlyUsage(tx, table.columns, localID, payload); err != nil {
+					return err
+				}
+				hour, _ := payload["hour_start"].(string)
+				usageOverlap.importedHourlyRows[origin] = transferHourlyRow{localID: localID, hourStart: hour}
+			}
 			if table.mutable {
 				updated, err := mergeMutableTransferRow(tx, table, localID, payload)
 				if err != nil {
@@ -1366,6 +1655,14 @@ func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accoun
 				incrementImportSummary(summary, table.name, "skipped")
 			}
 			continue
+		}
+		if table.name == "api_integration_usage_hourly" {
+			hour, _ := payload["hour_start"].(string)
+			_, exact := usageOverlap.retainedHourlyRows[origin]
+			_, legacy := usageOverlap.legacyRetainedHours[hour]
+			if exact || legacy {
+				return fmt.Errorf("store.ImportData: hourly history may cover already-compacted usage; reconcile the source archive before importing")
+			}
 		}
 		// Meter observations also arrive through live usage telemetry. Match their
 		// natural key and preserve the first observation, just like live insertion.
@@ -1444,6 +1741,9 @@ func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accoun
 			default:
 				value, ok := payload[column]
 				if !ok {
+					if table.name == "api_integration_usage_hourly" && isAddedHourlyTransferColumn(column) {
+						continue // Older archives use the database defaults for these fields.
+					}
 					return fmt.Errorf("store.ImportData: %s %s missing column %s", table.name, originRecordID, column)
 				}
 				columns = append(columns, column)
@@ -1462,6 +1762,7 @@ func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accoun
 				return err
 			}
 			if compacted > 0 {
+				usageOverlap.compactedOrigins[origin] = struct{}{}
 				incrementImportSummary(summary, table.name, "skipped")
 				continue
 			}
@@ -1508,14 +1809,6 @@ func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accoun
 				normalizedTokenValue(metadata.ReasoningOutputTokens, 0),
 			)
 		}
-		if table.name == "api_integration_usage_hourly" {
-			payload["origin_scope"] = origin.OriginID
-			for index, column := range columns {
-				if column == "origin_scope" {
-					values[index] = payload[column]
-				}
-			}
-		}
 		placeholders := strings.TrimRight(strings.Repeat("?,", len(columns)), ",")
 		query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", table.name, strings.Join(columns, ","), placeholders)
 		result, err := tx.Exec(query, values...)
@@ -1535,10 +1828,47 @@ func importTransferTable(tx *sql.Tx, source *sql.DB, table transferTable, accoun
 		if err := recordImportedOrigin(tx, table.name, localID, origin); err != nil {
 			return err
 		}
+		if table.name == "api_integration_usage_hourly" {
+			hour, _ := payload["hour_start"].(string)
+			usageOverlap.importedHourlyRows[origin] = transferHourlyRow{localID: localID, hourStart: hour}
+		}
 		incrementImportSummary(summary, table.name, "inserted")
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("store.ImportData: iterate %s: %w", table.name, err)
+	}
+	return nil
+}
+
+func isAddedHourlyTransferColumn(column string) bool {
+	switch column {
+	case "priced_requests", "unpriced_tokens", "cache_creation_1h_input_tokens", "source_device", "subscription_plan", "speed_source", "detail_kind":
+		return true
+	default:
+		return false
+	}
+}
+
+func verifyImportedHourlyUsage(tx *sql.Tx, columns []string, localID string, payload map[string]any) error {
+	conditions := []string{"id=?"}
+	args := []any{localID}
+	for _, column := range columns {
+		value, ok := payload[column]
+		if !ok {
+			if isAddedHourlyTransferColumn(column) {
+				continue
+			}
+			return fmt.Errorf("store.ImportData: hourly usage missing column %s", column)
+		}
+		conditions = append(conditions, column+" IS ?")
+		args = append(args, value)
+	}
+	var matches bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM api_integration_usage_hourly WHERE "+strings.Join(conditions, " AND ")+")", args...).Scan(&matches); err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("store.ImportData: hourly usage changed since it was imported; reconcile the source archive before importing")
 	}
 	return nil
 }
@@ -1662,7 +1992,7 @@ func importTransferSettings(tx *sql.Tx, source *sql.DB, summary *ImportSummary) 
 	return rows.Err()
 }
 
-func importCentralTransferMetadata(tx *sql.Tx, source *sql.DB, localInstallationID, originID string, summary *ImportSummary) error {
+func importCentralTransferMetadata(tx *sql.Tx, source *sql.DB, localInstallationID, originID string, compactedUsageOrigins map[transferOrigin]struct{}, summary *ImportSummary) error {
 	deviceRows, err := source.Query(`SELECT device_id, name, platform, created_at, revoked_at FROM transfer_devices ORDER BY created_at, device_id`)
 	if err != nil {
 		return fmt.Errorf("store.ImportData: query devices: %w", err)
@@ -1722,7 +2052,12 @@ func importCentralTransferMetadata(tx *sql.Tx, source *sql.DB, localInstallation
 			provenanceRows.Close()
 			return fmt.Errorf("store.ImportData: unsupported provenance table %q", table)
 		}
-		localID, found, err := findImportedLocalID(tx, table, transferOrigin{OriginID: targetOriginID, OriginRecordID: targetRecordID}, localInstallationID)
+		origin := transferOrigin{OriginID: targetOriginID, OriginRecordID: targetRecordID}
+		if _, compacted := compactedUsageOrigins[origin]; table == "api_integration_usage_events" && compacted {
+			incrementImportSummary(summary, "observation_provenance", "skipped")
+			continue
+		}
+		localID, found, err := findImportedLocalID(tx, table, origin, localInstallationID)
 		if err != nil || !found {
 			provenanceRows.Close()
 			if err != nil {

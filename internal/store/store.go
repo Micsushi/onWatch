@@ -822,43 +822,11 @@ func (s *Store) createTables() error {
 		CREATE INDEX IF NOT EXISTS idx_api_integration_usage_events_provider_model_time ON api_integration_usage_events(provider, model, captured_at COLLATE ONWATCH_RFC3339);
 		CREATE INDEX IF NOT EXISTS idx_api_integration_usage_events_source ON api_integration_usage_events(source_path);
 
-		CREATE TABLE IF NOT EXISTS api_integration_usage_hourly (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			origin_scope TEXT NOT NULL DEFAULT 'local',
-			hour_start TEXT NOT NULL,
-			integration_name TEXT NOT NULL,
-			provider TEXT NOT NULL,
-			account_name TEXT NOT NULL,
-			model TEXT NOT NULL,
-			reasoning_effort TEXT NOT NULL,
-			mode TEXT NOT NULL,
-			speed_mode TEXT NOT NULL,
-			request_count INTEGER NOT NULL,
-			prompt_tokens INTEGER NOT NULL,
-			completion_tokens INTEGER NOT NULL,
-			total_tokens INTEGER NOT NULL,
-			input_tokens INTEGER NOT NULL,
-			cached_input_tokens INTEGER NOT NULL,
-			cache_creation_input_tokens INTEGER NOT NULL,
-			output_tokens INTEGER NOT NULL,
-			reasoning_output_tokens INTEGER NOT NULL,
-			total_cost_usd REAL NOT NULL,
-			first_captured_at TEXT NOT NULL,
-			last_captured_at TEXT NOT NULL,
-			UNIQUE (
-				origin_scope, hour_start, integration_name, provider, account_name,
-				model, reasoning_effort, mode, speed_mode
-			)
-		);
-
-		CREATE INDEX IF NOT EXISTS idx_api_integration_usage_hourly_range
-			ON api_integration_usage_hourly(hour_start, integration_name);
-		CREATE INDEX IF NOT EXISTS idx_api_integration_usage_hourly_range_time
-			ON api_integration_usage_hourly(hour_start, last_captured_at COLLATE ONWATCH_RFC3339);
-
+` + apiIntegrationHourlyTable + apiIntegrationHourlyIndexes + `
 		CREATE TABLE IF NOT EXISTS api_integration_usage_compacted_fingerprints (
 			fingerprint TEXT PRIMARY KEY,
-			captured_at TEXT NOT NULL
+			captured_at TEXT NOT NULL,
+			hourly_id INTEGER
 		) WITHOUT ROWID;
 
 		CREATE TRIGGER IF NOT EXISTS prevent_compacted_api_integration_reinsert
@@ -890,8 +858,17 @@ func (s *Store) createTables() error {
 	if err := s.migrateSchema(); err != nil {
 		return fmt.Errorf("failed to migrate schema: %w", err)
 	}
+	if err := s.migrateAPIIntegrationHourlyBreakdown(); err != nil {
+		return fmt.Errorf("failed to migrate hourly usage breakdown: %w", err)
+	}
+	if err := s.ensureCompactedUsageHourlyID(); err != nil {
+		return fmt.Errorf("failed to migrate compacted usage membership: %w", err)
+	}
 	if err := s.ensureCentralSchema(); err != nil {
 		return fmt.Errorf("failed to create central schema: %w", err)
+	}
+	if err := s.ensureQuotaRetentionQueue(); err != nil {
+		return fmt.Errorf("failed to create quota retention queue: %w", err)
 	}
 	if err := s.ensureAPIIntegrationChartHours(); err != nil {
 		return fmt.Errorf("failed to create API integration chart hours: %w", err)

@@ -314,8 +314,8 @@ func (s *Store) InsertAPIIntegrationUsageEvent(event *apiintegrations.UsageEvent
 // CompactAPIIntegrationUsageEvents aggregates detailed events before cutoff into
 // hourly rows and retains compacted fingerprints so source replays stay idempotent.
 func (s *Store) CompactAPIIntegrationUsageEvents(cutoff time.Time) (APIIntegrationCompactionResult, error) {
-	result := APIIntegrationCompactionResult{Cutoff: cutoff.UTC()}
-	tx, err := s.db.Begin()
+	result := APIIntegrationCompactionResult{Cutoff: cutoff.UTC().Truncate(time.Hour)}
+	tx, err := s.beginHistoryWrite()
 	if err != nil {
 		return result, fmt.Errorf("begin API integration compaction: %w", err)
 	}
@@ -342,10 +342,29 @@ func (s *Store) CompactAPIIntegrationUsageEvents(cutoff time.Time) (APIIntegrati
 		return result, fmt.Errorf("reset API integration compaction workspace: %w", err)
 	}
 	if _, err := tx.Exec(`
-		CREATE TEMP TABLE temp_api_integration_usage_compaction AS
-		WITH annotated AS (
+		CREATE TEMP TABLE temp_api_integration_retention_candidates AS
+		WITH candidates AS (
+			SELECT *, CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS valid_metadata
+			FROM api_integration_usage_events
+			WHERE captured_at COLLATE ONWATCH_RFC3339 < ?
+		)
 			SELECT
-				substr(captured_at, 1, 13) || ':00:00Z' AS hour_start,
+				`+strings.ReplaceAll(chartSourceHour, "TIME", "captured_at")+` AS hour_start,
+				COALESCE((SELECT origin_id FROM data_transfer_records
+					WHERE table_name='api_integration_usage_events' AND local_record_id=CAST(e.id AS TEXT)
+					ORDER BY origin_id, origin_record_id LIMIT 1), 'local') AS origin_scope,
+				CASE
+					WHEN instr(source_path, '/Users/') > 0 THEN 'macOS source'
+					WHEN instr(source_path, ':' || char(92)) > 0 OR instr(source_path, ':/') > 0 THEN 'Windows source'
+					WHEN source_path LIKE 'device:%' OR source_path LIKE 'import:%' THEN 'Imported source'
+					ELSE 'Other / unknown source'
+				END AS source_device,
+				COALESCE(json_extract(valid_metadata, '$.quota_telemetry.plan'), '') AS subscription_plan,
+				COALESCE(json_extract(valid_metadata, '$.speed_source'), '') AS speed_source,
+				COALESCE(json_extract(valid_metadata, '$.cache_creation_1h_input_tokens'), 0) AS cache_creation_1h_input_tokens,
+				CASE WHEN `+apiIntegrationTotalOnly+` THEN
+					CASE WHEN `+apiIntegrationLikelyCodexContext+` THEN 'context' ELSE 'total_only' END
+					ELSE 'reported' END AS detail_kind,
 				integration_name,
 				provider,
 				account_name,
@@ -362,13 +381,16 @@ func (s *Store) CompactAPIIntegrationUsageEvents(cutoff time.Time) (APIIntegrati
 				output_tokens,
 				reasoning_output_tokens,
 				cost_usd,
-				captured_at
-			FROM api_integration_usage_events
-			WHERE captured_at COLLATE ONWATCH_RFC3339 < ?
-		)
+				captured_at, fingerprint
+			FROM candidates AS e
+	`, cutoffRaw); err != nil {
+		return result, fmt.Errorf("select API integration compaction candidates: %w", err)
+	}
+	if _, err := tx.Exec(`
+		CREATE TEMP TABLE temp_api_integration_usage_compaction AS
 		SELECT
-			hour_start, integration_name, provider, account_name, model,
-			reasoning_effort, mode, speed_mode,
+			origin_scope, hour_start, integration_name, provider, account_name, model,
+			reasoning_effort, mode, speed_mode, source_device, subscription_plan, speed_source, detail_kind,
 			COUNT(*) AS request_count,
 			COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
 			COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
@@ -379,12 +401,15 @@ func (s *Store) CompactAPIIntegrationUsageEvents(cutoff time.Time) (APIIntegrati
 			COALESCE(SUM(output_tokens), 0) AS output_tokens,
 			COALESCE(SUM(reasoning_output_tokens), 0) AS reasoning_output_tokens,
 			COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
+			COUNT(cost_usd) AS priced_requests,
+			COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN total_tokens ELSE 0 END), 0) AS unpriced_tokens,
+			SUM(cache_creation_1h_input_tokens) AS cache_creation_1h_input_tokens,
 			MIN(captured_at COLLATE ONWATCH_RFC3339) AS first_captured_at,
 			MAX(captured_at COLLATE ONWATCH_RFC3339) AS last_captured_at
-		FROM annotated
-		GROUP BY hour_start, integration_name, provider, account_name, model,
-			reasoning_effort, mode, speed_mode
-	`, cutoffRaw); err != nil {
+		FROM temp_api_integration_retention_candidates
+		GROUP BY origin_scope, hour_start, integration_name, provider, account_name, model,
+			reasoning_effort, mode, speed_mode, source_device, subscription_plan, speed_source, detail_kind
+	`); err != nil {
 		return result, fmt.Errorf("aggregate API integration compaction candidates: %w", err)
 	}
 
@@ -410,19 +435,21 @@ func (s *Store) CompactAPIIntegrationUsageEvents(cutoff time.Time) (APIIntegrati
 			reasoning_effort, mode, speed_mode, request_count,
 			prompt_tokens, completion_tokens, total_tokens, input_tokens,
 			cached_input_tokens, cache_creation_input_tokens, output_tokens,
-			reasoning_output_tokens, total_cost_usd, first_captured_at, last_captured_at
+			reasoning_output_tokens, total_cost_usd, first_captured_at, last_captured_at,
+			priced_requests, unpriced_tokens, cache_creation_1h_input_tokens, source_device, subscription_plan, speed_source, detail_kind
 		)
 		SELECT
-			'local', hour_start, integration_name, provider, account_name, model,
+			origin_scope, hour_start, integration_name, provider, account_name, model,
 			reasoning_effort, mode, speed_mode, request_count,
 			prompt_tokens, completion_tokens, total_tokens, input_tokens,
 			cached_input_tokens, cache_creation_input_tokens, output_tokens,
-			reasoning_output_tokens, total_cost_usd, first_captured_at, last_captured_at
+			reasoning_output_tokens, total_cost_usd, first_captured_at, last_captured_at,
+			priced_requests, unpriced_tokens, cache_creation_1h_input_tokens, source_device, subscription_plan, speed_source, detail_kind
 		FROM temp_api_integration_usage_compaction
 		WHERE 1
 		ON CONFLICT (
 			origin_scope, hour_start, integration_name, provider, account_name, model,
-			reasoning_effort, mode, speed_mode
+			reasoning_effort, mode, speed_mode, source_device, subscription_plan, speed_source, detail_kind
 		) DO UPDATE SET
 			request_count = request_count + excluded.request_count,
 			prompt_tokens = prompt_tokens + excluded.prompt_tokens,
@@ -434,19 +461,36 @@ func (s *Store) CompactAPIIntegrationUsageEvents(cutoff time.Time) (APIIntegrati
 			output_tokens = output_tokens + excluded.output_tokens,
 			reasoning_output_tokens = reasoning_output_tokens + excluded.reasoning_output_tokens,
 			total_cost_usd = total_cost_usd + excluded.total_cost_usd,
+			priced_requests = priced_requests + excluded.priced_requests,
+			unpriced_tokens = unpriced_tokens + excluded.unpriced_tokens,
+			cache_creation_1h_input_tokens = cache_creation_1h_input_tokens + excluded.cache_creation_1h_input_tokens,
 			first_captured_at = MIN(first_captured_at COLLATE ONWATCH_RFC3339, excluded.first_captured_at),
 			last_captured_at = MAX(last_captured_at COLLATE ONWATCH_RFC3339, excluded.last_captured_at)
 	`); err != nil {
 		return result, fmt.Errorf("store API integration hourly archive: %w", err)
 	}
 
-	if _, err := tx.Exec(`
-		INSERT OR IGNORE INTO api_integration_usage_compacted_fingerprints (fingerprint, captured_at)
-		SELECT fingerprint, captured_at
-		FROM api_integration_usage_events
-		WHERE captured_at COLLATE ONWATCH_RFC3339 < ?
-	`, cutoffRaw); err != nil {
+	fingerprintResult, err := tx.Exec(`
+		INSERT INTO api_integration_usage_compacted_fingerprints (fingerprint, captured_at, hourly_id)
+		SELECT c.fingerprint, c.captured_at, h.id
+		FROM temp_api_integration_retention_candidates c
+		JOIN api_integration_usage_hourly h USING (
+			origin_scope, hour_start, integration_name, provider, account_name, model, reasoning_effort,
+			mode, speed_mode, source_device, subscription_plan, speed_source, detail_kind
+		)
+	`)
+	if err != nil {
 		return result, fmt.Errorf("store compacted API integration fingerprints: %w", err)
+	}
+	fingerprints, err := fingerprintResult.RowsAffected()
+	if err != nil {
+		return result, fmt.Errorf("count compacted API integration fingerprints: %w", err)
+	}
+	if fingerprints != rawCount {
+		return result, fmt.Errorf("compaction recorded %d fingerprints for %d usage events", fingerprints, rawCount)
+	}
+	if err := compactCentralUsageReceipts(tx, cutoffRaw); err != nil {
+		return result, err
 	}
 	if _, err := tx.Exec(`
 		DELETE FROM data_transfer_records
@@ -475,6 +519,9 @@ func (s *Store) CompactAPIIntegrationUsageEvents(cutoff time.Time) (APIIntegrati
 	}
 	if _, err := tx.Exec(`DROP TABLE temp_api_integration_usage_compaction`); err != nil {
 		return result, fmt.Errorf("clear API integration compaction workspace: %w", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE temp_api_integration_retention_candidates`); err != nil {
+		return result, fmt.Errorf("clear API integration compaction candidates: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return result, fmt.Errorf("commit API integration compaction: %w", err)
@@ -701,8 +748,21 @@ func (s *Store) DeleteAPIIntegrationUsageEventsOlderThan(cutoff time.Time) (int6
 // QueryAPIIntegrationUsageSummary groups usage by integration/provider/account/model.
 func (s *Store) QueryAPIIntegrationUsageSummary() ([]APIIntegrationUsageSummaryRow, error) {
 	rows, err := s.db.Query(`
+		WITH usage AS (
+			SELECT integration_name, provider, account_name, model, 1 AS request_count,
+			       prompt_tokens, completion_tokens, total_tokens, input_tokens, cached_input_tokens,
+			       cache_creation_input_tokens, output_tokens, reasoning_output_tokens,
+			       cost_usd, captured_at
+			FROM api_integration_usage_events
+			UNION ALL
+			SELECT integration_name, provider, account_name, model, request_count,
+			       prompt_tokens, completion_tokens, total_tokens, input_tokens, cached_input_tokens,
+			       cache_creation_input_tokens, output_tokens, reasoning_output_tokens,
+			       total_cost_usd, last_captured_at
+			FROM api_integration_usage_hourly
+		)
 		SELECT integration_name, provider, account_name, model,
-		       COUNT(*),
+		       COALESCE(SUM(request_count), 0),
 		       COALESCE(SUM(prompt_tokens), 0),
 		       COALESCE(SUM(completion_tokens), 0),
 		       COALESCE(SUM(total_tokens), 0),
@@ -713,7 +773,7 @@ func (s *Store) QueryAPIIntegrationUsageSummary() ([]APIIntegrationUsageSummaryR
 		       COALESCE(SUM(reasoning_output_tokens), 0),
 		       COALESCE(SUM(cost_usd), 0),
 		       MAX(captured_at COLLATE ONWATCH_RFC3339)
-		FROM api_integration_usage_events
+		FROM usage
 		GROUP BY integration_name, provider, account_name, model
 		ORDER BY integration_name, provider, account_name, model
 		LIMIT ?
@@ -899,7 +959,7 @@ func (s *Store) QueryAPIIntegrationUsageEffortTotals(start, end time.Time, integ
 			SELECT integration_name, provider, account_name, model, reasoning_effort, mode, speed_mode,
 			       request_count, prompt_tokens, completion_tokens, total_tokens, input_tokens,
 			       cached_input_tokens, cache_creation_input_tokens, output_tokens,
-			       reasoning_output_tokens, total_cost_usd, 0, total_tokens, 0, last_captured_at
+			       reasoning_output_tokens, total_cost_usd, unpriced_tokens, total_tokens, priced_requests, last_captured_at
 			FROM api_integration_usage_hourly
 			WHERE hour_start < ? AND last_captured_at COLLATE ONWATCH_RFC3339 >= ?
 		)
@@ -1114,7 +1174,7 @@ func queryAPIIntegrationUsageBuckets(
 			       COALESCE(SUM(output_tokens), 0),
 			       COALESCE(SUM(reasoning_output_tokens), 0),
 			       COALESCE(SUM(total_cost_usd), 0),
-			       0,
+			       COALESCE(SUM(priced_requests), 0),
 			       MIN(first_captured_at COLLATE ONWATCH_RFC3339),
 			       MAX(last_captured_at COLLATE ONWATCH_RFC3339)
 			FROM api_integration_usage_hourly
@@ -1283,9 +1343,9 @@ func (s *Store) QueryAPIIntegrationUsageTotals(start, end time.Time, integration
 			       COALESCE(SUM(output_tokens), 0),
 			       COALESCE(SUM(reasoning_output_tokens), 0),
 			       COALESCE(SUM(total_cost_usd), 0),
-			       0,
+			       COALESCE(SUM(unpriced_tokens), 0),
 			       COALESCE(SUM(total_tokens), 0),
-			       0,
+			       COALESCE(SUM(priced_requests), 0),
 			       MAX(last_captured_at COLLATE ONWATCH_RFC3339)
 			FROM api_integration_usage_hourly
 			WHERE hour_start < ? AND last_captured_at COLLATE ONWATCH_RFC3339 >= ?

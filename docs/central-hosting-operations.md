@@ -167,6 +167,21 @@ retain observed timestamps and prioritize quota drops when sampling.
 Cost and token history reuse saved totals for complete hours at hourly
 and wider resolutions.
 
+Central history retention uses `ONWATCH_API_INTEGRATIONS_RETENTION` (30 days
+by default, or `0` to disable it). The server rolls up eligible usage in UTC
+day batches. Older hours retain the request, token and cost breakdown by
+account, model, effort, mode and speed, including price coverage and cache-write
+totals when available. Per-request and per-session details cover the detailed
+retention window. Custom range boundaries within a retained hour have hourly
+precision. Preserve an exact pre-retention backup when older detail is needed.
+
+Older quota history keeps representative observations and transition points
+for completed hours. Provider data whose account identity or imported source
+cannot safely be reduced retains its original observations. Expired ingest
+receipts are retired after the live replay window. Usage fingerprints still
+guard historical archive reimports. SQLite reuses freed pages in the active
+database. New `backup` snapshots write a compact SQLite copy.
+
 The dashboard prepares 7d and 30d usage and cost history for the current view
 after loading the selected charts. Saved results appear immediately while
 older results refresh. If a range still needs data, the plot shows a loading

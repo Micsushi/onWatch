@@ -99,8 +99,11 @@ func (s *Store) SubscriptionInputs(ctx context.Context, provider, account string
 		account = "default"
 	}
 	var events []subscription.Event
-	q := `SELECT captured_at,captured_at,model,reasoning_effort,speed_mode,source_path,1,input_tokens,cached_input_tokens,cache_creation_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,metadata_json,0 FROM api_integration_usage_events WHERE integration_name=? AND account_name=? AND captured_at COLLATE ONWATCH_RFC3339>=? AND captured_at COLLATE ONWATCH_RFC3339<?
- UNION ALL SELECT first_captured_at,last_captured_at,model,reasoning_effort,speed_mode,origin_scope,request_count,input_tokens,cached_input_tokens,cache_creation_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,'{}',1 FROM api_integration_usage_hourly WHERE integration_name=? AND account_name=? AND last_captured_at COLLATE ONWATCH_RFC3339>=? AND first_captured_at COLLATE ONWATCH_RFC3339<?`
+	q := `SELECT captured_at,captured_at,model,reasoning_effort,speed_mode,source_path,1,input_tokens,cached_input_tokens,cache_creation_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,metadata_json,0,'' FROM api_integration_usage_events WHERE integration_name=? AND account_name=? AND captured_at COLLATE ONWATCH_RFC3339>=? AND captured_at COLLATE ONWATCH_RFC3339<?
+ UNION ALL SELECT first_captured_at,last_captured_at,model,reasoning_effort,speed_mode,origin_scope,request_count,input_tokens,cached_input_tokens,cache_creation_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,
+    json_object('speed_source',speed_source,'cache_creation_1h_input_tokens',cache_creation_1h_input_tokens,
+        'quota_telemetry',json_object('plan',subscription_plan)),1,source_device
+ FROM api_integration_usage_hourly WHERE integration_name=? AND account_name=? AND last_captured_at COLLATE ONWATCH_RFC3339>=? AND first_captured_at COLLATE ONWATCH_RFC3339<?`
 	bounds := []any{integration, account, start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano)}
 	args := append(append([]any{}, bounds...), bounds...)
 	rows, err := s.db.QueryContext(ctx, q, args...)
@@ -114,10 +117,10 @@ func (s *Store) SubscriptionInputs(ctx context.Context, provider, account string
 	}
 	for rows.Next() {
 		var e subscription.Event
-		var at, last, path, metadata string
+		var at, last, path, metadata, sourceDevice string
 		var counts agentusage.TokenCounts
 		var archived int
-		if err = rows.Scan(&at, &last, &e.Model, &e.Effort, &e.Speed, &path, &e.Requests, &counts.InputTokens, &counts.CachedInputTokens, &counts.CacheCreationTokens, &counts.OutputTokens, &counts.ReasoningTokens, &counts.TotalTokens, &metadata, &archived); err != nil {
+		if err = rows.Scan(&at, &last, &e.Model, &e.Effort, &e.Speed, &path, &e.Requests, &counts.InputTokens, &counts.CachedInputTokens, &counts.CacheCreationTokens, &counts.OutputTokens, &counts.ReasoningTokens, &counts.TotalTokens, &metadata, &archived, &sourceDevice); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -160,16 +163,18 @@ func (s *Store) SubscriptionInputs(ctx context.Context, provider, account string
 		}
 		var meta struct {
 			SpeedSource string `json:"speed_source"`
-			Cache1h     int    `json:"cache_creation_1h_input_tokens"`
+			Cache1h     *int   `json:"cache_creation_1h_input_tokens"`
 			Quota       struct {
 				Plan string `json:"plan"`
 			} `json:"quota_telemetry"`
 		}
 		_ = json.Unmarshal([]byte(metadata), &meta)
 		e.Plan = meta.Quota.Plan
-		counts.CacheCreation1hTokens = meta.Cache1h
-		// Archives retain total cache writes, but omit the five-minute / one-hour split.
-		if !e.Archived || e.CacheWrite == 0 {
+		if meta.Cache1h != nil {
+			counts.CacheCreation1hTokens = *meta.Cache1h
+		}
+		// Older archives omitted the five-minute / one-hour cache-write split.
+		if !e.Archived || e.CacheWrite == 0 || meta.Cache1h != nil {
 			e.Cost = pricing.CalculateCost(priceModel, counts, standard)
 			e.Priced = e.Cost > 0
 		}
@@ -180,6 +185,8 @@ func (s *Store) SubscriptionInputs(ctx context.Context, provider, account string
 			e.Credits, e.CreditsKnown = subscription.CodexCredits(e.Model, e.Speed, counts)
 		}
 		switch {
+		case sourceDevice != "":
+			e.Device = sourceDevice
 		case strings.Contains(path, "/Users/"):
 			e.Device = "macOS source"
 		case strings.Contains(path, ":\\") || strings.Contains(path, ":/"):
